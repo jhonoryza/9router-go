@@ -11,6 +11,7 @@ import (
 	"9router/proxy/internal/handlers/shared"
 	"9router/proxy/internal/log"
 	"9router/proxy/internal/models"
+	"9router/proxy/internal/providers"
 )
 
 // Live catalog refresh — the only paths that ever fetch a provider's live
@@ -42,7 +43,12 @@ type persistedLiveCatalog struct {
 // hasLiveCatalogResolver reports whether a provider's connection would be
 // fetched by a refresh (the same set resolveLiveCatalog used to fetch).
 func hasLiveCatalogResolver(providerID string) bool {
-	return providerID == "kiro" || providerID == "grok-cli" || isCompatibleProviderID(providerID)
+	if providerID == "kiro" || providerID == "grok-cli" || providerID == commandcodeCatalogProvider ||
+		providerID == "anthropic" || providerID == "qoder" || providerID == "qoder-cn" ||
+		isCompatibleProviderID(providerID) {
+		return true
+	}
+	return providers.ModelsListURL(providerID) != "" || providerHasModelsFetcher(providerID)
 }
 
 // RefreshLiveCatalogs fetches the live catalog for every active connection of
@@ -139,9 +145,31 @@ func (h *ChatHandler) liveCatalogFetcher(conn *models.ProviderConnection, connDa
 		return func(ctx context.Context, token string) []LiveModel {
 			return h.fetchGrokCLILiveCatalog(ctx, conn, connData, token)
 		}
+	case providerID == commandcodeCatalogProvider:
+		return func(ctx context.Context, token string) []LiveModel {
+			return h.fetchCommandcodeLiveCatalog(ctx, conn, token)
+		}
 	case isCompatibleProviderID(providerID):
+		// Upstream fetchCompatibleModelIds: custom nodes publish whatever
+		// their own /models endpoint reports.
 		return func(ctx context.Context, _ string) []LiveModel {
 			return h.fetchCompatibleNodeModels(ctx, conn, connData, providerID)
+		}
+	case providerID == "anthropic":
+		return func(ctx context.Context, token string) []LiveModel {
+			return h.fetchAnthropicLiveCatalog(ctx, conn, connData, token)
+		}
+	case providerID == "qoder" || providerID == "qoder-cn":
+		// Qoder signs its model list per account (COSY), so there is no
+		// anonymous /v1/models feed.
+		return func(ctx context.Context, token string) []LiveModel {
+			return h.fetchQoderLiveCatalog(ctx, conn, connData, token)
+		}
+	case providers.ModelsListURL(providerID) != "" || providerHasModelsFetcher(providerID):
+		// Providers that publish an OpenAI-style models feed with per-model
+		// limits (nous, openrouter, tokenharbor, opencode zen/go, mistral, …).
+		return func(ctx context.Context, token string) []LiveModel {
+			return h.fetchModelsFeedLiveCatalog(ctx, conn, connData, providerID, token)
 		}
 	default:
 		return nil
