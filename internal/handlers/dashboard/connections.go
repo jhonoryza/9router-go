@@ -1,6 +1,7 @@
 package dashboard
 
 import (
+	"9router/proxy/internal/browsercookies"
 	"9router/proxy/internal/connlimit"
 	"9router/proxy/internal/handlers/chat"
 	"9router/proxy/internal/handlerutil"
@@ -88,10 +89,10 @@ func (h *DashboardHandler) HandleGetProvidersClient(w http.ResponseWriter, r *ht
 	accountFiltered := make([]*models.ProviderConnection, 0, len(providerFiltered))
 	for _, c := range providerFiltered {
 		// "active" means the account can serve a request, not that the toggle
-		// is on. A credit-exhausted connection with isActive=1 is not active,
-		// so filtering on the toggle alone hides the accounts the operator
-		// most needs to see.
-		active := providers.IsEffectivelyActive(c.IsActive, "", providers.HasActiveCooldown(c.Data))
+		// is on. A credit-exhausted or cooldown-locked connection with
+		// isActive=1 is not active, so filtering reads the same effective
+		// status derivation as sanitizeProviderConnection.
+		_, active := providers.ConnectionStatus(c.IsActive, c.Data)
 		if accountStatus == "active" && !active {
 			continue
 		}
@@ -144,11 +145,11 @@ const (
 // usageSupportedProviders mirrors upstream USAGE_SUPPORTED_PROVIDERS
 // (registry features.usage).
 var usageSupportedProviders = []string{
-	"antigravity", "claude", "codebuddy-cn", "codebuddy-intl", "codex",
-	"commandcode", "commandcode-goat", "deepseek", "gemini-cli", "gemini-web", "github", "glm", "glm-cn",
+	"agy-acp", "antigravity", "claude", "clinepass", "cloudflare-ai", "codebuddy-cn", "codebuddy-intl", "codex",
+	"commandcode", "commandcode-goat", "deeprelay", "deepseek", "gemini-cli", "gemini-web", "github", "glm", "glm-cn",
 	"grok-cli", "groq", "kimi", "kiro", "minimax", "minimax-cn", "minimax-code",
-	"minimax-code-global", "ollama",
-	"free-pi", "opencode-go", "opencode-zen", "qoder", "qoder-cn", "trae",
+	"minimax-code-global", "ollama", "opendesign",
+	"free-pi", "freebuff", "opencode-go", "opencode-zen", "qoder", "qoder-cn", "trae",
 	"vercel-ai-gateway", "xiaomi-mimo", "zed",
 	"zcode",
 }
@@ -156,9 +157,9 @@ var usageSupportedProviders = []string{
 // usageApikeyProviders mirrors upstream USAGE_APIKEY_PROVIDERS
 // (registry features.usageApikey).
 var usageApikeyProviders = []string{
-	"codebuddy-cn", "codebuddy-intl", "commandcode", "commandcode-goat", "deepseek", "gemini-web", "glm",
+	"clinepass", "cloudflare-ai", "codebuddy-cn", "codebuddy-intl", "commandcode", "commandcode-goat", "deeprelay", "deepseek", "gemini-web", "glm",
 	"glm-cn", "groq", "kimi", "kiro", "minimax", "minimax-cn", "ollama",
-	"free-pi", "opencode-go", "opencode-zen", "qoder", "qoder-cn",
+	"free-pi", "freebuff", "opencode-go", "opencode-zen", "opendesign", "qoder", "qoder-cn",
 	"vercel-ai-gateway", "xiaomi-mimo",
 }
 
@@ -176,7 +177,7 @@ func isUsageEligibleConnection(c *models.ProviderConnection) bool {
 	if !strSliceContains(usageSupportedProviders, c.Provider) && !strSliceContains(usageSupportedProviders, p) {
 		return false
 	}
-	return c.AuthType == "oauth" || strSliceContains(usageApikeyProviders, c.Provider) || strSliceContains(usageApikeyProviders, p)
+	return c.AuthType == "oauth" || c.AuthType == "mcode-lease" || strSliceContains(usageApikeyProviders, c.Provider) || strSliceContains(usageApikeyProviders, p)
 }
 
 func uniqueSortedProviders(conns []*models.ProviderConnection) []string {
@@ -370,6 +371,10 @@ func sanitizeProviderConnection(c *models.ProviderConnection) map[string]any {
 		out := map[string]any{}
 		for _, f := range []string{
 			"baseUrl", "azureEndpoint", "deployment", "apiVersion", "accountId",
+			// Vertex: which path version the connection targets (v1 or v1beta1).
+			// Not secret, and without it the edit form reopens with the
+			// version blanked, so the operator cannot tell which is set.
+			"vertexApiVersion",
 			"region", "projectId", "resourceUrl", "proxyPoolId",
 			"connectionProxyEnabled", "connectionProxyUrl", "connectionNoProxy",
 			"githubLogin", "githubName", "githubEmail", "githubUserId",
@@ -395,10 +400,12 @@ func sanitizeProviderConnection(c *models.ProviderConnection) map[string]any {
 	// works. Derived from testStatus + live cooldown + stored lastError with
 	// the same vocabulary the request path uses, so the dashboard stops
 	// counting a credit-exhausted account as connected.
+	testStatus, _ := safe["testStatus"].(string)
 	lastError, _ := safe["lastError"].(string)
-	effective := providers.EffectiveStatusWithError(c.IsActive, fmt.Sprintf("%v", safe["testStatus"]), providers.HasActiveCooldown(c.Data), lastError)
+	cooldown := providers.HasActiveCooldown(c.Data)
+	effective := providers.EffectiveStatusWithError(c.IsActive, testStatus, cooldown, lastError)
 	safe["effectiveStatus"] = effective
-	safe["isEffectivelyActive"] = providers.IsEffectivelyActiveWithError(c.IsActive, fmt.Sprintf("%v", safe["testStatus"]), providers.HasActiveCooldown(c.Data), lastError)
+	safe["isEffectivelyActive"] = providers.IsEffectivelyActiveWithError(c.IsActive, testStatus, cooldown, lastError)
 	safe["statusVariant"] = providers.StatusVariant(c.IsActive, effective)
 	return safe
 }
@@ -490,6 +497,22 @@ func (h *DashboardHandler) HandleCreateConnection(w http.ResponseWriter, r *http
 		}
 	}
 	if apiKey != "" {
+		// gemini-web's credential is the whole site Cookie header, and the
+		// modal hands it over as apiKey. A paste is often a Cookie-Editor JSON
+		// export, so render it once here: the row, every later probe and every
+		// chat turn then read the header form. A malformed export is refused at
+		// the boundary rather than stored and sent to the site as a header it
+		// cannot read. deepseek-web, grok-web, perplexity-web and uc-web are
+		// excluded: their apiKey is a token or a single cookie value, not a
+		// header, so the JSON-cookie parser must not read it.
+		if req.Provider == "gemini-web" {
+			normalized, err := browsercookies.NormalizeCookieHeaderInput(apiKey)
+			if err != nil {
+				handlerutil.WriteJSONError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			apiKey = normalized
+		}
 		dataMap["apiKey"] = apiKey
 	}
 	if len(req.ProviderSpecificData) > 0 {
@@ -591,7 +614,7 @@ func (h *DashboardHandler) HandleCreateConnection(w http.ResponseWriter, r *http
 			// Overwriting rewrites the row in place, keeping its id and its
 			// place in the rotation; adding a second row with the same name would
 			// leave the account picker with two candidates it cannot tell apart.
-			if err := h.Repo.ReplaceProviderConnectionPayload(existing.ID, name, dataStr); err != nil {
+			if err := h.Repo.ReplaceProviderConnectionPayload(r.Context(), existing.ID, name, dataStr); err != nil {
 				handlerutil.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 				return
 			}
@@ -635,7 +658,7 @@ func (h *DashboardHandler) HandleCreateConnection(w http.ResponseWriter, r *http
 				handlerutil.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 				return
 			}
-			if err := h.Repo.ReplaceProviderConnectionPayload(dup.ID, connectionDisplayName(dup), dataStr); err != nil {
+			if err := h.Repo.ReplaceProviderConnectionPayload(r.Context(), dup.ID, connectionDisplayName(dup), dataStr); err != nil {
 				handlerutil.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 				return
 			}
@@ -649,7 +672,7 @@ func (h *DashboardHandler) HandleCreateConnection(w http.ResponseWriter, r *http
 		}
 	}
 
-	if err := h.Repo.CreateProviderConnectionFull(req.ID, req.Provider, req.AuthType, name, req.Priority, dataStr); err != nil {
+	if err := h.Repo.CreateProviderConnectionFull(r.Context(), req.ID, req.Provider, req.AuthType, name, req.Priority, dataStr); err != nil {
 		handlerutil.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -937,6 +960,9 @@ func (h *DashboardHandler) HandleUpdateConnection(w http.ResponseWriter, r *http
 	if hasIsActive && a {
 		chat.ClearCodexQuotaBlock(id)
 	}
+	// The edit may have changed the node's baseUrl or the credential; the
+	// cached catalogue belongs to the previous configuration.
+	liveModelsCatalog.invalidate(id)
 
 	handlerutil.WriteJSON(w, http.StatusOK, map[string]any{
 		"status":        "ok",
@@ -1083,7 +1109,8 @@ func (h *DashboardHandler) HandleExportProviderKeys(w http.ResponseWriter, r *ht
 }
 
 // HandleDeleteConnection handles DELETE /api/connections/{id}.
-// Calls DeleteProviderConnection.
+// Calls DeleteProviderConnectionWithCount and prunes combos when the last
+// connection for a non-keyless provider is removed.
 func (h *DashboardHandler) HandleDeleteConnection(w http.ResponseWriter, r *http.Request) {
 	id := getURLParam(r, "id")
 	if id == "" {
@@ -1091,11 +1118,16 @@ func (h *DashboardHandler) HandleDeleteConnection(w http.ResponseWriter, r *http
 		return
 	}
 
-	if err := h.Repo.DeleteProviderConnection(id); err != nil {
+	provider, remaining, err := h.Repo.DeleteProviderConnectionWithCount(r.Context(), id)
+	if err != nil {
 		handlerutil.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	connlimit.Close(id) // release breaker/backoff state so nothing leaks
+	liveModelsCatalog.invalidate(id)
+	if provider != "" && remaining == 0 {
+		h.pruneDeletedProviderFromCombosBestEffort(r.Context(), provider)
+	}
 
 	handlerutil.WriteJSON(w, http.StatusOK, map[string]any{"status": "ok", "id": id})
 }
@@ -1113,7 +1145,15 @@ func (h *DashboardHandler) HandleGetConnectionModels(w http.ResponseWriter, r *h
 		handlerutil.WriteJSONError(w, http.StatusBadRequest, "missing connection id")
 		return
 	}
-	h.writeConnectionModels(w, r, id)
+	// Reopening the panel, a double click and the free-only press right after a
+	// plain import all ask the same question within seconds. serve collapses
+	// them into one upstream call and replays the answer for a minute, so the
+	// second open of a 460-model catalogue is not another 2.6 s round trip.
+	// Cache-Control: no-store below is set by the JSON writers; the replay sets
+	// X-Models-Cache so a hit is visible in the network panel.
+	liveModelsCatalog.serve(w, r, id, func(cw http.ResponseWriter, cr *http.Request) {
+		h.writeConnectionModels(cw, cr, id)
+	})
 }
 
 // writeConnectionModels is HandleGetConnectionModels with the connection id
@@ -1537,6 +1577,107 @@ func (h *DashboardHandler) writeConnectionModels(w http.ResponseWriter, r *http.
 			"provider":     conn.Provider,
 			"connectionId": conn.ID,
 			"models":       cv,
+		})
+		return
+	}
+
+	if conn.Provider == "claude" {
+		token := connData.AccessToken
+		if token == "" {
+			token = connData.APIKey
+		}
+		if token == "" {
+			handlerutil.WriteJSONError(w, http.StatusUnauthorized, "no valid token found")
+			return
+		}
+		headers := map[string]string{
+			"Authorization":     "Bearer " + token,
+			"Anthropic-Version": "2023-06-01",
+			"Anthropic-Beta":    "oauth-2025-04-20",
+			"Content-Type":      "application/json",
+		}
+		status, body, err := validateProbeDo(r.Context(), http.MethodGet, "https://api.anthropic.com/v1/models?limit=1000", headers, nil)
+		if err != nil {
+			statusCode, _, errMsg := ClassifyUpstreamNetworkError(err)
+			handlerutil.WriteJSONError(w, statusCode, "failed to fetch models: "+errMsg)
+			return
+		}
+		if status != http.StatusOK {
+			handlerutil.WriteJSONError(w, status, fmt.Sprintf("failed to fetch models: %d", status))
+			return
+		}
+		var listResp struct {
+			Data []struct {
+				ID          string `json:"id"`
+				DisplayName string `json:"display_name"`
+			} `json:"data"`
+		}
+		_ = json.Unmarshal(body, &listResp)
+		models := make([]map[string]string, 0, len(listResp.Data))
+		for _, m := range listResp.Data {
+			name := m.DisplayName
+			if name == "" {
+				name = m.ID
+			}
+			models = append(models, map[string]string{
+				"id":   m.ID,
+				"name": name,
+			})
+		}
+		handlerutil.WriteJSON(w, http.StatusOK, map[string]any{
+			"provider":     conn.Provider,
+			"connectionId": conn.ID,
+			"models":       models,
+		})
+		return
+	}
+
+	if conn.Provider == "anthropic" {
+		token := connData.APIKey
+		if token == "" {
+			token = connData.AccessToken
+		}
+		if token == "" {
+			handlerutil.WriteJSONError(w, http.StatusUnauthorized, "no API key configured")
+			return
+		}
+		headers := map[string]string{
+			"x-api-key":         token,
+			"Anthropic-Version": "2023-06-01",
+			"Content-Type":      "application/json",
+		}
+		status, body, err := validateProbeDo(r.Context(), http.MethodGet, "https://api.anthropic.com/v1/models", headers, nil)
+		if err != nil {
+			statusCode, _, errMsg := ClassifyUpstreamNetworkError(err)
+			handlerutil.WriteJSONError(w, statusCode, "failed to fetch models: "+errMsg)
+			return
+		}
+		if status != http.StatusOK {
+			handlerutil.WriteJSONError(w, status, fmt.Sprintf("failed to fetch models: %d", status))
+			return
+		}
+		var listResp struct {
+			Data []struct {
+				ID          string `json:"id"`
+				DisplayName string `json:"display_name"`
+			} `json:"data"`
+		}
+		_ = json.Unmarshal(body, &listResp)
+		models := make([]map[string]string, 0, len(listResp.Data))
+		for _, m := range listResp.Data {
+			name := m.DisplayName
+			if name == "" {
+				name = m.ID
+			}
+			models = append(models, map[string]string{
+				"id":   m.ID,
+				"name": name,
+			})
+		}
+		handlerutil.WriteJSON(w, http.StatusOK, map[string]any{
+			"provider":     conn.Provider,
+			"connectionId": conn.ID,
+			"models":       models,
 		})
 		return
 	}

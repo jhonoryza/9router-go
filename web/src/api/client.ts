@@ -58,6 +58,8 @@ export interface Combo {
   updatedAt: string
   /** Raw JSON of the combo's smart rules. Absent means the combo has none. */
   matchRules?: string
+  /** Combo-specific system prompt; unset falls back to the global custom prompt. */
+  customPrompt?: string
   /** Derived server-side: the members the rules currently own. */
   autoMembers?: string[]
 }
@@ -147,6 +149,8 @@ export interface APIKey {
   keyDisplay?: string
   /** Rate limits. 0 means unlimited. */
   rateLimitRpm?: number
+  rateLimitRph?: number
+  rateLimitRpd?: number
   rateLimitTpm?: number
   rateLimitConcurrency?: number
   /** Lifetime prompt+completion token budget. 0 means unlimited. */
@@ -179,6 +183,8 @@ export interface APIKey {
 
 export interface APIKeyPolicy {
   rateLimitRpm?: number
+  rateLimitRph?: number
+  rateLimitRpd?: number
   rateLimitTpm?: number
   rateLimitConcurrency?: number
   /** Lifetime token budget. 0 means unlimited. */
@@ -193,7 +199,7 @@ export interface APIKeyPolicy {
   name?: string
   /** Plan template to inherit. An empty string detaches the key. */
   planId?: string
-  /**
+/**
    * Per-period cost budget, in integer USD micros (1e-6 of a dollar). Always send
    * a number: the server treats an omitted field as "keep stored value" and an
    * explicit 0 as "disable", so 0 is how the operator clears a cost limit.
@@ -207,6 +213,10 @@ export interface APIKeyPolicy {
   alertPct?: number
   /** True when exhausted requests are refused with 402; false when they only carry a warning header. */
   hardCutoff?: boolean
+  /** Model allowlist, in the shape the policy route writes it whole.
+   *  `restricted` accompanies `allow`: an omitted flag means "unrestricted", so
+   *  sending only `allow` does not restrict a key. */
+  access?: { restricted?: boolean; allow: string[] }
 }
 
 /**
@@ -251,6 +261,8 @@ export interface Plan {
   limitTokens: number
   rpmLimit: number
   tpmLimit: number
+  rphLimit: number
+  rpdLimit: number
   concurrencyLimit: number
   period: PlanPeriod
   alertPct: number
@@ -309,6 +321,11 @@ export interface Settings {
   appName?: string
   appLogoUrl?: string
   requireApiKey?: boolean
+  appDescription?: string
+  appTagline?: string
+  loginLogo?: string
+  trayAppName?: string
+  trayIcon?: string
   tunnelDashboardAccess?: boolean
   tunnelWatchdogEnabled?: boolean
   tailscaleWatchdogEnabled?: boolean
@@ -340,8 +357,14 @@ export interface Settings {
   headroomUrl?: string
   headroomTimeoutMs?: number
   headroomKompress?: boolean
+  /** Qoder / Qoder CN daily-credit check-in. */
+  qoderCheckin?: boolean
+  /** MiniMax Code daily check-in (每日签到). */
+  minimaxCheckin?: boolean
   semanticCacheEnabled?: boolean
   semanticCacheTTL?: number
+  // Prompt-cache window 9router pins on Claude head anchors: "5m" (default) or "1h".
+  claudeCacheTtl?: '5m' | '1h'
   semanticCacheMaxEntries?: number
   autoUpdate?: boolean
   /** Dashboard security & SSO (profile page, Next parity). */
@@ -406,6 +429,28 @@ export interface ProviderOverridesResponse {
   headers: Record<string, string>
   builtinHeaders: Record<string, string>
   blockedHeaders: string[]
+}
+
+/** One editable capability field, as the server describes it. */
+export interface ModelCapsField {
+  key: string
+  label: string
+  desc: string
+  type: 'boolean' | 'number'
+}
+
+/**
+ * The per-model capability editor's payload. `capsOverride` holds only what the
+ * operator pinned (absent key = Auto); `detected` is what the gateway currently
+ * resolves, so an Auto field shows the real number rather than a placeholder.
+ */
+export interface ModelCapsOverrideResponse {
+  provider: string
+  model: string
+  capsOverride: Record<string, boolean | number>
+  detected: Record<string, unknown>
+  fields: ModelCapsField[]
+  maxTokens: number
 }
 
 export interface TunnelStatusResponse {
@@ -670,6 +715,19 @@ export interface ProviderNode {
   limits?: ProviderNodeLimits
 }
 
+/** Availability of a live candidate provider namespace or composed id. */
+export interface ProviderNodeFieldAvailability {
+  value: string
+  status: 'available' | 'taken' | 'invalid' | 'automatic' | 'random'
+  reason?: string
+  providerId?: string
+}
+
+export interface ProviderNodeAvailability {
+  prefix: ProviderNodeFieldAvailability
+  urlSuffix: ProviderNodeFieldAvailability
+}
+
 /**
  * ProviderNodeLimits mirrors the Go side (ProviderNodeLimitsResponse). Live
  * figures (`rpmUsedWindow`, `activeConcurrency`) come from the gateway's own
@@ -763,6 +821,7 @@ export interface ConnectionQuotaInfo {
 
 export interface ConnectionUsageResponse {
   plan?: string
+  message?: string
   quotas?: Record<string, ConnectionQuotaInfo> | ConnectionQuotaInfo[]
   error?: string
 }
@@ -916,7 +975,7 @@ export interface FreebuffSessionSwitchResponse {
 }
 
 export interface FreebuffSessionStatusResponse {
-  status: 'active' | 'none' | 'unauthorized' | 'banned' | 'country_blocked'
+  status: 'active' | 'queued' | 'ended' | 'none' | 'unauthorized' | 'banned' | 'country_blocked'
   /** Account this report describes — set so the UI can name it. */
   connectionId?: string
   connectionName?: string
@@ -1051,6 +1110,25 @@ export interface CacheEntriesResponse {
   }
 }
 
+/** One provider/model pair's circuit breaker snapshot. */
+export interface ModelBreakerStatus {
+  /** `closed` serves normally; `cooling` sits out a cooldown; `disabled` needs a reset. */
+  state: 'closed' | 'cooling' | 'disabled'
+  provider: string
+  model: string
+  /** Consecutive model-scoped failures since the last success. */
+  failures: number
+  /** Cooldown cycles already served, which is what makes the next one longer. */
+  cooldowns: number
+  /** Milliseconds until the pair is probed again. 0 when there is no timer. */
+  retryAfterMs: number
+}
+
+/** The panel response: held-back pairs ordered first by the backend. */
+export interface ModelBreakerStatusResponse {
+  models: ModelBreakerStatus[]
+}
+
 export interface CompressionModeStats {
   count: number
   tokensSaved: number
@@ -1135,12 +1213,74 @@ export interface JailbreakDoc {
   keywords?: JailbreakKeyword[]
   /** Models matching one of these rules never get this preset. */
   excludes?: JailbreakKeyword[]
+  /** Explicit on/off switch. An absent value on a synced preset means off. */
+  enabled?: boolean
   /** Operator arrangement position in the preset list. */
   order?: number
+  /**
+   * Where the prompt lands in the outbound body. "" and "system" prepend it as
+   * the system prompt (the default a legacy or imported preset keeps);
+   * "append" places it after the original content.
+   */
+  position?: string
+  /**
+   * What kind of turn the prompt travels as. "" sends it as a system prompt;
+   * "chat" sends it as a scripted trailing user turn for endpoints with no
+   * system prompt slot.
+   */
+  mode?: string
+  /**
+   * Scope of one client API key: empty is every key, a non-empty id makes this
+   * preset visible only to requests that present that key. The resolver
+   * prefers a key-scoped match over the global one.
+   */
+  apiKeyId?: string
   /** RFC3339 UTC stamp the store filled on first write. */
   createdAt?: string
   /** RFC3339 UTC stamp of the last write. */
   updatedAt?: string
+  /**
+   * Provenance of a preset the auto-sync worker wrote: the repository it came
+   * from ("owner/repo@ref") and the file inside it. A preset carrying both is
+   * rewritten by every pass of that source; one carrying neither was typed,
+   * uploaded or imported by hand and sync never touches it.
+   */
+  syncOrigin?: string
+  syncPath?: string
+}
+
+/** One GitHub collection the preset library auto-syncs from. */
+export interface JailbreakSyncSource {
+  id: string
+  /** Anything the GitHub import accepts: owner/repo, a GitHub URL, or a raw file URL. */
+  target: string
+  /** Branch, tag or sha to follow. Empty follows the repository default. */
+  ref?: string
+  /** Paused sources are kept and never fetched. */
+  enabled: boolean
+  /** Label the panel shows; derived from the target when absent. */
+  name?: string
+  lastSyncAt?: string
+  lastError?: string
+  lastResult?: JailbreakSyncResult
+}
+
+/** What one pass of one source did. */
+export interface JailbreakSyncResult {
+  written: number
+  updated: number
+  orphaned: number
+  failed: number
+  files?: JailbreakSyncFile[]
+}
+
+/** One file of one pass. */
+export interface JailbreakSyncFile {
+  path: string
+  preset?: string
+  /** "written" | "updated" | "unchanged" | "orphaned" | "failed" */
+  action: string
+  reason?: string
 }
 
 /**
@@ -1156,6 +1296,8 @@ export interface JailbreakKeyword {
 export interface JailbreakModelConfig {
   enabled: boolean
   presetId: string
+  /** Empty is every key; a key-scoped binding outranks the same model's global one. */
+  apiKeyId?: string
 }
 
 /** The global exclude list: models matching these rules are never injected. */
@@ -1190,7 +1332,7 @@ export interface JailbreakImportResult {
 /** Why one model id resolved (or did not resolve) to a preset. */
 export interface JailbreakMatch {
   injected: boolean
-  /** global-exclude | exact-binding | keyword | preset-exclude | no-match */
+  /** global-exclude | exact-binding | key-binding | keyword | preset-exclude | no-match */
   reason: string
   presetId?: string
   presetName?: string
@@ -1430,6 +1572,19 @@ export function normalizeConnection(c: ProviderConnection): ProviderConnection {
   } as ProviderConnection
 }
 
+// One MiniMax Code account's last daily check-in outcome, as the background
+// loop records it. Mirrors internal/minimaxcheckin.Result.
+export interface MiniMaxCheckinResult {
+  outcome: 'claimed' | 'done' | 'inactive' | 'ineligible' | 'failed'
+  credit: number
+  streak: number
+  message?: string
+  provider: string
+  account: string
+  accountId: string
+  checkedAt: string
+}
+
 // Connections API
 export const api = {
   // Connections
@@ -1596,6 +1751,12 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(payload),
     }),
+  /** Checks a candidate prefix and URL suffix for immediate availability. */
+  checkProviderNodeAvailability: (payload: { prefix?: string; urlSuffix?: string; type?: string; apiType?: string }) =>
+    request<ProviderNodeAvailability>('/api/provider-nodes/availability', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   deleteProviderNode: (id: string) =>
     request<{ success: boolean }>(`/api/provider-nodes/${encodeURIComponent(id)}`, {
       method: 'DELETE',
@@ -1622,7 +1783,7 @@ export const api = {
     ),
   /** List models from a connection's upstream (compatible nodes; upstream GET /api/providers/[id]/models). */
   getConnectionModels: (connectionId: string) =>
-    request<{ provider: string; connectionId: string; models: Array<{ id?: string; name?: string; model?: string } | string> }>(
+    request<{ provider: string; connectionId: string; models: Array<{ id?: string; name?: string; model?: string; context_length?: number; contextLength?: number; max_completion_tokens?: number; maxOutputTokens?: number; capabilities?: { vision?: boolean; reasoning?: boolean } } | string> }>(
       `/api/providers/${encodeURIComponent(connectionId)}/models`,
     ),
 
@@ -1631,7 +1792,7 @@ export const api = {
     const res = await request<any>('/api/combos')
     return Array.isArray(res) ? res : (res.combos || [])
   },
-  createCombo: (payload: { id?: string; name: string; kind?: string; models: string | string[]; strategy?: string; matchRules?: SmartRule[] }) =>
+  createCombo: (payload: { id?: string; name: string; kind?: string; models: string | string[]; strategy?: string; matchRules?: SmartRule[]; customPrompt?: string }) =>
     request<{ success: boolean; id: string }>('/api/combos', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -1688,6 +1849,106 @@ export const api = {
         }
       >
     }>('/api/models/meta'),
+
+  /**
+   * Playground: a turn taken through the gateway's own dispatch, from the
+   * dashboard session rather than an engine key. `keyId` scopes the turn to
+   * that key (its model allowlist, budget and usage attribution) and is
+   * omitted for the global scope.
+   *
+   * The gateway's Chat Completions stream is read as it arrives instead of
+   * being awaited whole: each `data:` line is one upstream delta, so the caller
+   * can render tokens while the provider is still producing them.
+   *
+   * `signal` is the Stop button: aborting closes the request, and the engine
+   * cancels the upstream call it was making on this turn's behalf.
+   *
+   * Nothing here is persisted — the conversation lives in the caller's state.
+   */
+  playgroundChatStream: async (
+    payload: {
+      model: string
+      messages: { role: string; content: string }[]
+      temperature?: number
+      maxTokens?: number
+      keyId?: string
+    },
+    handlers: {
+      signal?: AbortSignal
+      onDelta?: (kind: 'content' | 'reasoning', chunk: string) => void
+    } = {},
+  ): Promise<{ model: string; tokens: number | null; finish: string; text: string; reasoning: string }> => {
+    const res = await fetch('/api/playground/chat', {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      body: JSON.stringify({ ...payload, stream: true }),
+      signal: handlers.signal,
+    })
+    if (res.status === 401) handleUnauthorized('/api/playground/chat')
+    if (!res.ok) throw new ApiError(await responseErrorMessage(res), res.status)
+
+    const reader = res.body?.getReader()
+    if (!reader) throw new ApiError('the gateway returned no stream body', res.status)
+
+    const decoder = new TextDecoder()
+    let buffer = ''
+    let text = ''
+    let reasoning = ''
+    let model = ''
+    let finish = ''
+    let tokens: number | null = null
+
+    // One SSE frame per `data:` line: the engine forwards upstream chunks
+    // unchanged, so the shape is the OpenAI delta and not a private one.
+    const applyFrame = (raw: string) => {
+      const frame = JSON.parse(raw) as Record<string, any>
+      if (frame?.error) throw new ApiError(formatApiError(frame.error, 'stream error'), res.status)
+      if (typeof frame?.model === 'string' && frame.model) model = frame.model
+      if (typeof frame?.usage?.total_tokens === 'number') tokens = frame.usage.total_tokens
+      const choice = frame?.choices?.[0]
+      if (!choice) return
+      if (typeof choice.finish_reason === 'string' && choice.finish_reason) finish = choice.finish_reason
+      const delta = choice.delta || {}
+      const think =
+        typeof delta.reasoning_content === 'string'
+          ? delta.reasoning_content
+          : typeof delta.reasoning === 'string'
+            ? delta.reasoning
+            : ''
+      if (think) {
+        reasoning += think
+        handlers.onDelta?.('reasoning', think)
+      }
+      if (typeof delta.content === 'string' && delta.content) {
+        text += delta.content
+        handlers.onDelta?.('content', delta.content)
+      }
+    }
+
+    try {
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        buffer += decoder.decode(value, { stream: true })
+        const lines = buffer.split('\n')
+        buffer = lines.pop() || ''
+        for (const line of lines) {
+          const trimmed = line.trim()
+          if (!trimmed.startsWith('data:')) continue
+          const data = trimmed.slice(5).trim()
+          if (!data || data === '[DONE]') continue
+          applyFrame(data)
+        }
+      }
+    } finally {
+      // A stopped turn keeps the text that already arrived: that partial answer
+      // is what the operator saw, and throwing it away would misreport what the
+      // gateway actually did.
+      void reader.cancel().catch(() => {})
+    }
+
+    return { model, tokens, finish, text, reasoning }
+  },
 
   // API Keys
   getApiKeys: () => request<APIKey[]>('/api/keys'),
@@ -2017,6 +2278,14 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(settings),
     }),
+  // MiniMax Code daily check-in: the last outcome per account, and an
+  // immediate claim for one connection (magpie's "Check in now").
+  getMiniMaxCheckins: () =>
+    request<{ checkins: Record<string, MiniMaxCheckinResult> }>('/api/minimax/checkins'),
+  miniMaxCheckinNow: (connectionId: string) =>
+    request<MiniMaxCheckinResult>(`/api/minimax/checkins/${encodeURIComponent(connectionId)}`, {
+      method: 'POST',
+    }),
   /**
    * Reads live USD rates for the requested codes and overlays them on the
    * stored table. `codes` is the catalog the dashboard offers
@@ -2053,6 +2322,14 @@ export const api = {
       '/api/settings/database/vacuum',
       { method: 'POST' }
     ),
+  // The body carries the confirmation word: the gateway ignores a restart
+  // request that could not set a JSON body, so a cross-site form post cannot
+  // stop the process.
+  restartGateway: () =>
+    request<{ success: boolean; restarting: boolean }>('/api/system/restart', {
+      method: 'POST',
+      body: JSON.stringify({ confirm: 'restart' }),
+    }),
   testRtk: (data: { text: string; config?: Record<string, unknown> }) =>
     request<{
       originalTokens: number
@@ -2100,6 +2377,19 @@ export const api = {
       `/api/providers/${encodeURIComponent(providerId)}/overrides`,
       { method: 'PUT', body: JSON.stringify({ headers }) },
     ),
+  /**
+   * Per-model capability overrides (the model editor). The model segment is
+   * percent-encoded because an id carries slashes and colons.
+   */
+  getModelCapsOverride: (providerId: string, model: string) =>
+    request<ModelCapsOverrideResponse>(
+      `/api/providers/${encodeURIComponent(providerId)}/models/${encodeURIComponent(model)}/caps`,
+    ),
+  saveModelCapsOverride: (providerId: string, model: string, capsOverride: Record<string, boolean | number>) =>
+    request<ModelCapsOverrideResponse>(
+      `/api/providers/${encodeURIComponent(providerId)}/models/${encodeURIComponent(model)}/caps`,
+      { method: 'PUT', body: JSON.stringify({ capsOverride }) },
+    ),
   // OAuth Flows
   initiateFreebuff: () => request<FreebuffInitiateResponse>('/api/oauth/freebuff/initiate', { method: 'POST' }),
   pollFreebuff: (fingerprintId: string, fingerprintHash: string, expiresAt?: number | string) =>
@@ -2116,12 +2406,21 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ connectionId, model }),
     }),
-  getAntigravityAuthorizeUrl: (redirectUri: string) =>
+  getAntigravityAuthorizeUrl: (redirectUri: string, proxy = false) =>
     request<{ url: string; redirectUrl: string; authUrl: string; state: string; redirectUri: string }>(
-      `/api/oauth/antigravity/authorize?redirect_uri=${encodeURIComponent(redirectUri)}`,
+      `/api/oauth/antigravity/authorize?redirect_uri=${encodeURIComponent(redirectUri)}${proxy ? '&proxy=1' : ''}`,
     ),
   antigravityExchange: (code: string, redirectUri: string, state?: string) =>
     request<{ success: boolean; error?: string }>('/api/oauth/antigravity/exchange', {
+      method: 'POST',
+      body: JSON.stringify({ code, redirectUri, state }),
+    }),
+  getAGYACPAuthorizeUrl: (redirectUri: string, proxy = false) =>
+    request<{ url: string; redirectUrl: string; authUrl: string; state: string; redirectUri: string }>(
+      `/api/oauth/agy-acp/authorize?redirect_uri=${encodeURIComponent(redirectUri)}${proxy ? '&proxy=1' : ''}`,
+    ),
+  agyACPExchange: (code: string, redirectUri: string, state?: string) =>
+    request<{ success: boolean; error?: string }>('/api/oauth/agy-acp/exchange', {
       method: 'POST',
       body: JSON.stringify({ code, redirectUri, state }),
     }),
@@ -2191,6 +2490,10 @@ export const api = {
   codexPollStatus: (state: string) =>
     request<{ status: string; connectionId?: string; email?: string; error?: string }>(
       `/api/oauth/codex/poll-status?state=${encodeURIComponent(state)}`
+    ),
+  getOAuthCallbackResult: (state: string) =>
+    request<{ found: boolean; state?: string; raw?: string; error?: string; errorDesc?: string }>(
+      `/api/oauth/callback-result?state=${encodeURIComponent(state)}`
     ),
   codexStopProxy: () => request<{ success: boolean }>('/api/oauth/codex/stop-proxy'),
   authcodeAuthorize: (provider: string, redirectUri?: string) => {
@@ -2270,6 +2573,26 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ connectionId, adId }),
     }),
+  freebuffAd: (connectionId: string) =>
+    request<{
+      ad: {
+        adId: string
+        clickUrl?: string
+        creative: {
+          title?: string
+          body?: string
+          cta?: string
+          imageUrl?: string
+          sponsorName?: string
+          brandColor?: string
+        }
+      } | null
+    }>(`/api/freebuff/ad?connectionId=${encodeURIComponent(connectionId)}`),
+  freebuffImpression: (connectionId: string, adId: string) =>
+    request<{ recorded: boolean }>('/api/freebuff/ad/impression', {
+      method: 'POST',
+      body: JSON.stringify({ connectionId, adId }),
+    }),
 
   kiroImport: (refreshToken: string) =>
     request<{ success: boolean; id?: string; error?: string }>('/api/oauth/kiro/import', {
@@ -2289,11 +2612,11 @@ export const api = {
       body: JSON.stringify({ apiKey, region }),
     }),
   kiroSocialAuthorize: (provider: 'google' | 'github') =>
-    request<{ authUrl: string; url: string; state: string }>(`/api/oauth/kiro/social-authorize?provider=${provider}`),
-  kiroSocialExchange: (code: string) =>
+    request<{ authUrl: string; url: string; state: string; codeVerifier: string }>(`/api/oauth/kiro/social-authorize?provider=${provider}`),
+  kiroSocialExchange: (code: string, codeVerifier: string, provider?: 'google' | 'github') =>
     request<{ success: boolean; id?: string; error?: string }>('/api/oauth/kiro/social-exchange', {
       method: 'POST',
-      body: JSON.stringify({ code }),
+      body: JSON.stringify({ code, codeVerifier, provider }),
     }),
   cursorImport: (accessToken: string, machineId: string) =>
     request<{ success: boolean; id: string; error?: string }>('/api/oauth/cursor/import', {
@@ -2722,6 +3045,58 @@ export const api = {
     } catch {}
     return { requireLogin: false }
   },
+  // the dashboard password from the browser before the first login. The
+  // server only accepts this from a loopback peer while no password is stored.
+  getSetup: async (): Promise<{ status: boolean; databaseType: string }> => {
+    const res = await fetch('/api/setup')
+    if (!res.ok) return { status: false, databaseType: 'sqlite' }
+    const data = await res.json()
+    return { status: !!data.status, databaseType: data.databaseType || 'sqlite' }
+  },
+  setup: async (
+    password: string,
+    advancedMode?: boolean
+  ): Promise<{ success: boolean; error?: string }> => {
+    const res = await fetch('/api/setup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password, ...(advancedMode === undefined ? {} : { advancedMode }) }),
+    })
+    if (res.ok) {
+      sessionStorage.setItem('9router_auth', 'true')
+      localStorage.setItem('9router_auth', 'true')
+      return { success: true }
+    }
+    let errText = 'Setup failed'
+    try {
+      const errJson = await res.json()
+      errText = errJson.error?.message || errJson.error || errJson.message || errText
+    } catch {}
+    return { success: false, error: errText }
+  },
+  // Skip the password step: the dashboard answers without a login (the same
+  // switch Settings > Security exposes as "Require login"), so this is only
+  // offered on a fresh install from the local machine.
+  setupSkip: async (): Promise<{ success: boolean; error?: string }> => {
+    const res = await fetch('/api/setup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ skipPassword: true }),
+    })
+    if (res.ok) {
+      // The server sets the httpOnly auth_token cookie on success; the client
+      // gate mirrors what api.login does.
+      sessionStorage.setItem('9router_auth', 'true')
+      localStorage.setItem('9router_auth', 'true')
+      return { success: true }
+    }
+    let errText = 'Setup failed'
+    try {
+      const errJson = await res.json()
+      errText = errJson.error?.message || errJson.error || errJson.message || errText
+    } catch {}
+    return { success: false, error: errText }
+  },
   login: async (password: string, newPassword?: string): Promise<LoginResponse> => {
     const res = await fetch('/api/auth/login', {
       method: 'POST',
@@ -2803,6 +3178,19 @@ export const api = {
       request<CompressionAnalyticsSummary>(
         `/api/analytics/compression?period=${encodeURIComponent(period)}`
       ),
+    // Per-model circuit breaker: one provider/model pair, distinct from the
+    // provider breaker. `retryAfterMs` is 0 for a pair that does not come
+    // back on a timer (closed, or disabled).
+    getModelBreakers: () => request<ModelBreakerStatusResponse>('/api/model-breakers'),
+    /** Lifts one pair. The only way a disabled model serves again. */
+    resetModelBreaker: (provider: string, model: string) =>
+      request<{ status: string }>(
+        `/api/model-breakers/${encodeURIComponent(provider)}/${encodeURIComponent(model)}/reset`,
+        { method: 'POST' }
+      ),
+    /** Lifts every pair, for after a provider-wide outage. */
+    resetAllModelBreakers: () =>
+      request<{ status: string }>('/api/model-breakers/reset', { method: 'POST' }),
   logout: async () => {
     try {
       await fetch('/api/auth/logout', { method: 'POST' })
@@ -2829,11 +3217,14 @@ export const api = {
     name: string
     prompt: string
     geminiSafety: boolean
+    enabled: boolean
     source?: string
     kind?: string
     keywords?: JailbreakKeyword[]
     excludes?: JailbreakKeyword[]
     order?: number
+    syncOrigin?: string
+    syncPath?: string
   }) =>
     request<{ success: boolean }>('/api/jailbreak/presets', {
       method: 'PUT',
@@ -2844,10 +3235,73 @@ export const api = {
       method: 'DELETE',
     }),
   listJailbreakModels: () => request<Record<string, JailbreakModelConfig>>('/api/jailbreak/models'),
+  // Preset auto-sync: the GitHub collections the library follows. One pass
+  // rewrites only the presets it wrote itself, so an operator's hand-made
+  // preset is never touched and a file upstream dropped is reported as
+  // orphaned rather than deleted.
+  listJailbreakSyncSources: () =>
+    request<{ sources: JailbreakSyncSource[] }>('/api/jailbreak/sync/sources'),
+  saveJailbreakSyncSources: (sources: JailbreakSyncSource[]) =>
+    request<{ sources: JailbreakSyncSource[]; ok: boolean }>('/api/jailbreak/sync/sources', {
+      method: 'PUT',
+      body: JSON.stringify({ sources }),
+    }),
+  runJailbreakSync: () =>
+    request<{ outcomes: { source: JailbreakSyncSource; result: JailbreakSyncResult }[]; ok: boolean }>(
+      '/api/jailbreak/sync/run',
+      { method: 'POST' },
+    ),
+  // GitHub credential and mirror. The api.github.com quota is 60 anonymous
+  // requests an hour and 5,000 with a token, so a library following several
+  // collections needs one. The token is never returned by the GET — only
+  // whether one is set and where it came from.
+  getJailbreakGithub: () =>
+    request<{
+      tokenSet: boolean
+      source: 'dashboard' | 'environment' | 'none'
+      apiBase: string
+      rawBase: string
+      envToken: boolean
+      envMirror: boolean
+      /** Bodies held for a conditional (If-None-Match) re-fetch. */
+      cached: number
+      cacheMax: number
+    }>('/api/jailbreak/github'),
+  setJailbreakGithubToken: (token: string) =>
+    request<{ ok: boolean; tokenSet: boolean }>('/api/jailbreak/github/token', {
+      method: 'PUT',
+      body: JSON.stringify({ token }),
+    }),
   setJailbreakModel: (id: string, presetId: string, enabled: boolean) =>
     request<{ success: boolean }>('/api/jailbreak/models', {
       method: 'PUT',
       body: JSON.stringify({ id, presetId, enabled }),
+    }),
+  // One API key's bindings, already filtered to that key: the map is keyed by
+  // the bare model id, so a row here is the key's own override of whatever the
+  // global binding above says.
+  listJailbreakKeyBindings: (keyId: string) =>
+    request<Record<string, JailbreakModelConfig>>(
+      `/api/jailbreak/keys/bindings?keyId=${encodeURIComponent(keyId)}`,
+    ),
+  // Arm a preset for one model under one key only. The same `enabled` toggle
+  // convention the global write uses: omitted arms it, presetId "off"/"none"
+  // means turn it off rather than delete the row.
+  setJailbreakKeyModel: (keyId: string, id: string, presetId: string, enabled: boolean) =>
+    request<{ ok: boolean; keyId: string; id: string; enabled: boolean; presetId: string }>(
+      '/api/jailbreak/keys/model',
+      {
+        method: 'PUT',
+        body: JSON.stringify({ keyId, id, presetId, enabled }),
+      },
+    ),
+  // Drop one key-scoped binding outright. The per-key delete button calls this;
+  // unlike setJailbreakKeyModel('off'), which only turns the row off, this
+  // removes it. The same model's global binding is untouched.
+  deleteJailbreakKeyModel: (keyId: string, id: string) =>
+    request<{ ok: boolean; keyId: string; id: string }>('/api/jailbreak/keys/model', {
+      method: 'DELETE',
+      body: JSON.stringify({ keyId, id }),
     }),
   deleteJailbreakModel: (id: string) =>
     request<{ ok: boolean; id: string }>('/api/jailbreak/models', {
@@ -2885,6 +3339,29 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ id, messages }),
     }),
+  /**
+   * The same preview, resolved under one client API key's scope.
+   *
+   * The gateway's preview endpoint already reads `apiKeyId` from the body — the
+   * tester needs both scopes of one id to diff them, and passing the key here is
+   * what makes the second body the one that key would actually carry.
+   */
+  previewJailbreakKey: (
+    id: string,
+    messages: { role: string; content: string }[],
+    apiKeyId: string,
+  ) =>
+    request<{
+      injected: boolean
+      reason: string
+      presetId?: string
+      presetName?: string
+      prompt?: string
+      messages: { role: string; content: string }[]
+    }>('/api/jailbreak/preview', {
+      method: 'POST',
+      body: JSON.stringify({ id, messages, apiKeyId }),
+    }),
   reorderJailbreakPresets: (order: string[]) =>
     request<{ ok: boolean }>('/api/jailbreak/presets/order', {
       method: 'PUT',
@@ -2894,10 +3371,13 @@ export const api = {
     request<{ models: string[] }>('/api/jailbreak/models/catalog'),
   getJailbreakUsage: () =>
     request<{ usage: Record<string, number> }>('/api/jailbreak/usage'),
-  explainJailbreak: (id: string) =>
+  // The scope is the second resolver argument: passing one client key's id
+  // re-runs the same resolution under that key, so a key-scoped binding can be
+  // shown winning over the same model's global binding.
+  explainJailbreak: (id: string, apiKeyId = '') =>
     request<JailbreakMatch>('/api/jailbreak/resolve', {
       method: 'POST',
-      body: JSON.stringify({ id }),
+      body: JSON.stringify({ id, apiKeyId }),
     }),
   duplicateJailbreakPreset: (id: string, newId?: string) =>
     request<{ ok: boolean; preset: JailbreakDoc }>(`/api/jailbreak/presets/${encodeURIComponent(id)}/duplicate`, {

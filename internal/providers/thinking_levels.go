@@ -92,6 +92,9 @@ var patternThinking = []thinkingPattern{
 	// thinking cannot be disabled. Upstream carries the same override
 	// (thinkingLevels.js:44).
 	{Pattern: "*gemini*argon*", Levels: []string{"low", "medium", "high"}},
+	// Gemini 4 Hydrogen: LOW/MEDIUM/HIGH/XHIGH — adds an xhigh tier above Argon.
+	// Thinking cannot be disabled, so "none" is stripped by CanDisableThinking.
+	{Pattern: "*gemini*hydrogen*", Levels: []string{"low", "medium", "high", "xhigh"}},
 	{Pattern: "*gemini-4*", Levels: []string{"low", "medium", "high"}},
 	// Gemini 3.8 tiered ids carry the tier in the model id
 	// (gemini-3.8-flash-low/medium/high) and answer 400
@@ -181,10 +184,12 @@ var codexModelThinkingLevels = map[string][]string{
 	"gpt-6-sol":   {"low", "medium", "high", "xhigh", "max"},
 	"gpt-6-luna":  {"low", "medium", "high", "xhigh", "max"},
 	"gpt-6.1-sol": {"low", "medium", "high", "xhigh", "max"},
+	"gpt-6.2-sol": {"low", "medium", "high", "xhigh", "max"},
 	// The `[1m]` ids resolve to their base model upstream (upstreamModelId),
 	// so they keep the base model's level set.
-	"gpt-6-sol[1m]":  {"low", "medium", "high", "xhigh", "max"},
-	"gpt-6-luna[1m]": {"low", "medium", "high", "xhigh", "max"},
+	"gpt-6-sol[1m]":   {"low", "medium", "high", "xhigh", "max"},
+	"gpt-6-luna[1m]":  {"low", "medium", "high", "xhigh", "max"},
+	"gpt-6.2-sol[1m]": {"low", "medium", "high", "xhigh", "max"},
 }
 
 // codexModelLevels returns the registry-declared levels for a Codex model, with

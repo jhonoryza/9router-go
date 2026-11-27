@@ -3,6 +3,7 @@ package chat
 import (
 	"context"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 
@@ -13,6 +14,7 @@ import (
 	"9router/proxy/internal/models"
 	"9router/proxy/internal/pricing"
 	"9router/proxy/internal/providers"
+	"9router/proxy/internal/thinking"
 )
 
 // ModelInfoObject represents a model entry in the /v1/models response. The
@@ -32,9 +34,15 @@ type ModelInfoObject struct {
 	// the client would read as a real limit. Upstream emits them on combo
 	// entries too (comboSeatLimits in src/app/api/v1/models/route.js), taking
 	// the smallest window in the combo's seat tree.
-	ContextLength       *int                       `json:"context_length,omitempty"`
-	MaxCompletionTokens *int                       `json:"max_completion_tokens,omitempty"`
-	Pricing             *pricing.OpenRouterPricing `json:"pricing,omitempty"`
+	ContextLength       *int `json:"context_length,omitempty"`
+	MaxCompletionTokens *int `json:"max_completion_tokens,omitempty"`
+	// ThinkingLevels is the selectable reasoning-level set the dashboard
+	// picker shows ("none,low,…"), emitted so clients can build an effort
+	// selector from the gateway instead of a per-model table. Omitted when the
+	// model has no reasoning. Upstream 7abc190d added the same field to
+	// buildModelsList (getThinkingLevels → model.thinking_levels).
+	ThinkingLevels []string                   `json:"thinking_levels,omitempty"`
+	Pricing        *pricing.OpenRouterPricing `json:"pricing,omitempty"`
 }
 
 // ConnectionHasCredential reports whether a provider connection carries auth
@@ -532,6 +540,41 @@ func (h *ChatHandler) buildModelsListForMode(
 	aliases := h.modelAliasTargets()
 	nodePrefixes := h.providerNodePrefixMap()
 
+	// Upstream injects a fake "noauth" connection for every noAuth provider
+	// that has no active connection row, in every mode (route.js:379-386:
+	// "Include no-auth free providers (e.g. opencode) so their models are
+	// exposed in /v1/models"). The per-provider loop then publishes that
+	// provider's static catalog (+ custom models) exactly like a connected
+	// one, so `oc/muse-spark-…` is listed whether or not the operator created
+	// a connection. Without this, modeListAll and modeListConnected answered
+	// with zero noAuth entries the moment any other connection existed.
+	//
+	// Sorted ids: the registry map iterates in random order and the response
+	// must be byte-stable across calls (TestHandleModels_StableKeyOrder).
+	noAuthIDs := make([]string, 0, 8)
+	for id, cfg := range providers.KnownProviders {
+		if cfg.NoAuth && !cfg.Hidden {
+			noAuthIDs = append(noAuthIDs, id)
+		}
+	}
+	slices.Sort(noAuthIDs)
+	for _, id := range noAuthIDs {
+		if _, ok := firstPerProvider[id]; ok {
+			continue
+		}
+		// The static dump published the alias spelling (e.g. "oc"); publish
+		// the same one here so ids stay consistent across modes.
+		alias := providers.GetProviderAlias(id)
+		if alias == "" || alias == id {
+			alias = id
+		}
+		if _, ok := firstPerProvider[alias]; ok {
+			continue
+		}
+		firstPerProvider[alias] = nil
+		order = append(order, alias)
+	}
+
 	for _, provID := range order {
 		conn := firstPerProvider[provID]
 		data = h.appendConnectionModels(ctx, data, seen, conn, provID, customs, aliases, nodePrefixes, isDisabled)
@@ -564,6 +607,15 @@ func (h *ChatHandler) appendConnectionModels(
 	isDisabled func(provider, modelID string) bool,
 ) []ModelInfoObject {
 	connData := parseConnectionModelData(conn)
+
+	// A Mistral connection can opt into the reference gateway's Vibe wire
+	// contract with providerSpecificData.usageLane = "vibe". Keep the parse
+	// local to this connection: the ordinary Mistral API lane is untouched.
+	var sharedData shared.ConnectionData
+	if conn != nil && conn.Data != "" {
+		_ = json.Unmarshal([]byte(conn.Data), &sharedData)
+	}
+	vibeMistral := providerID == "mistral" && providers.IsMistralVibeConnection(sharedData.ProviderSpecificData)
 
 	staticAlias := providers.GetProviderAlias(providerID)
 	if staticAlias == "" {
@@ -606,13 +658,11 @@ func (h *ChatHandler) appendConnectionModels(
 	}
 
 	// Upstream: a live catalog replaces the static one only when the operator
-	// has not pinned enabledModels on the connection.
+	// has not pinned enabledModels on the connection. A nil conn is the
+	// noAuth fake connection (upstream's {id: "noauth"} placeholder): it has
+	// no data to parse and no credentials, so it goes straight to static.
 	liveByID := make(map[string]LiveModel)
-	if len(ids) == 0 {
-		var sharedData shared.ConnectionData
-		if conn.Data != "" {
-			_ = json.Unmarshal([]byte(conn.Data), &sharedData)
-		}
+	if len(ids) == 0 && conn != nil {
 		for _, live := range h.resolveLiveCatalog(ctx, conn, &sharedData, providerID) {
 			liveByID[live.ID] = live
 			ids = append(ids, live.ID)
@@ -622,6 +672,48 @@ func (h *ChatHandler) appendConnectionModels(
 		ids = providers.GetProviderModels(staticAlias)
 		if len(ids) == 0 {
 			ids = providers.GetProviderModels(outputAlias)
+		}
+	}
+
+	if vibeMistral && !hasExplicitEnabledModels {
+		// The reference gateway publishes chat models only, plus a clone of
+		// each target under its gateway-only alias. Upstream aliases that
+		// carry the same name are dropped before the clones are added.
+		chatIDs := make([]string, 0, len(ids))
+		for _, id := range ids {
+			if providers.IsMistralVibeAlias(id) {
+				continue
+			}
+			if live, ok := liveByID[id]; ok && live.CompletionChat != nil && !*live.CompletionChat {
+				delete(liveByID, id)
+				continue
+			}
+			chatIDs = append(chatIDs, id)
+		}
+		ids = chatIDs
+		if len(ids) == 0 {
+			// No live feed (or no chat models in it): use the tested model
+			// set from the reference gateway's README.
+			ids = append(ids, providers.MistralVibeCanonicalModels...)
+		}
+		for _, alias := range providers.MistralVibeAliases {
+			targetPresent := false
+			for _, id := range ids {
+				if id == alias.Target {
+					targetPresent = true
+					break
+				}
+			}
+			if !targetPresent {
+				continue
+			}
+			ids = append(ids, alias.Alias)
+			if live, ok := liveByID[alias.Target]; ok {
+				clone := live
+				clone.ID = alias.Alias
+				clone.Name = alias.Alias
+				liveByID[alias.Alias] = clone
+			}
 		}
 	}
 
@@ -766,6 +858,7 @@ func (h *ChatHandler) appendConnectionModels(
 			Capabilities:        &caps,
 			ContextLength:       optionalTokenLimit(ctxLen),
 			MaxCompletionTokens: optionalTokenLimit(maxOut),
+			ThinkingLevels:      providers.GetThinkingLevels(providerID, modelID),
 			Pricing:             pricing.BuildOpenRouterPricing(outputAlias, modelID),
 		})
 	}
@@ -852,6 +945,7 @@ func appendStaticModel(data []ModelInfoObject, seen map[string]bool, alias, mode
 		Capabilities:        &caps,
 		ContextLength:       optionalTokenLimit(ctxLen),
 		MaxCompletionTokens: optionalTokenLimit(maxOut),
+		ThinkingLevels:      providers.GetThinkingLevels(alias, modelID),
 		Pricing:             pricing.BuildOpenRouterPricing(alias, modelID),
 	})
 }
@@ -925,6 +1019,7 @@ func (h *ChatHandler) appendLooseCustomModels(
 				Capabilities:        &caps,
 				ContextLength:       optionalTokenLimit(ctxLen),
 				MaxCompletionTokens: optionalTokenLimit(maxOut),
+				ThinkingLevels:      providers.GetThinkingLevels(prefix, cm.ID),
 				Pricing:             pricing.BuildOpenRouterPricing(prefix, cm.ID),
 			})
 		}
@@ -1101,30 +1196,77 @@ func (h *ChatHandler) comboSeatCapabilities(seat string, connMap ...map[string]*
 		modelID = seat[slash+1:]
 		providerID = providers.ResolveAlias(prefix)
 	}
+	// Strip a trailing thinking suffix like "(max)" before the capability
+	// lookup: the tables are keyed by the bare model id, and a suffixed seat
+	// would resolve to the floor capability instead of the model's own block.
+	modelID = thinking.StripSuffix(modelID)
 	return providers.GetCapabilitiesDetailForModel(providerID, modelID)
 }
 
-// comboSeatLimits walks a combo's whole seat tree and returns the smallest
-// context window and the smallest max output any seat in it can serve. A combo
-// can hand the request to any seat, so the only limit it can promise is its
-// narrowest one; upstream takes the same minimum (Math.min over seats), and
-// aggregateComboCapabilities aggregates the capabilities block with the same
-// minimum for maxOutput.
+// comboSeatLimits walks a combo's whole seat tree and returns the context
+// window and max output the combo advertises. "min" (the default, the unset
+// mode) narrows to the smallest seat window so the combo only promises what
+// every seat agrees on; "max" advertises the widest seat window so a fallback
+// chain that fails past a small-window seat can still advertise its full
+// window; "custom" advertises the operator-declared ContextWindow when set,
+// otherwise falling back to min.
 //
-// A seat that is itself a combo name contributes its own leaves' minimum, and
-// cycles are cut: a name already on the walk contributes nothing, which is
-// what bounds a self-referencing combo (upstream's `visiting` set).
-func (h *ChatHandler) comboSeatLimits(index comboIndex, comboName string, connMap ...map[string]*ModelInfo) (contextWindow, maxOutput int) {
-	visiting := make(map[string]bool, 4)
-	visiting[comboName] = true
-	return h.minComboSeatLimits(index, index[comboName], visiting, connMap...)
-}
-
-func (h *ChatHandler) minComboSeatLimits(index comboIndex, seats []string, visiting map[string]bool, connMap ...map[string]*ModelInfo) (contextWindow, maxOutput int) {
+// A seat that is itself a combo name contributes its own leaves' result, and
+// cycles are cut: a name already on the walk contributes nothing, which bounds
+// a self-referencing combo (upstream's `visiting` set).
+func (h *ChatHandler) comboSeatLimits(index comboIndex, comboName string, settings *db.SettingsData, connMap ...map[string]*ModelInfo) (contextWindow, maxOutput int) {
 	var cm map[string]*ModelInfo
 	if len(connMap) > 0 {
 		cm = connMap[0]
 	}
+	visiting := make(map[string]bool, 4)
+	visiting[comboName] = true
+	minWindow, maxWindow, maxOut := h.comboSeatWindowRange(index, index[comboName], visiting, settings, cm)
+	cs := comboStrategyFor(settings, comboName)
+	return resolveComboContextWindow(cs.ContextWindowMode, cs.ContextWindow, minWindow, maxWindow), maxOut
+}
+
+// resolveComboContextWindow picks the window a combo advertises from its
+// stored mode and the range its seats span. It mirrors upstream's
+// resolveComboContextWindow (src/lib/db/repos/combosRepo.js): "custom" wins
+// with a positive stored value, "max" advertises the widest seat, and
+// everything else (including an unset mode) advertises the narrowest.
+func resolveComboContextWindow(mode string, custom, minWindow, maxWindow int) int {
+	if mode == db.ComboWindowModeCustom && custom > 0 {
+		return custom
+	}
+	if mode == db.ComboWindowModeMax && maxWindow > 0 {
+		return maxWindow
+	}
+	return minWindow
+}
+
+// comboStrategyFor returns the stored strategy row for a combo, or the zero
+// value when settings were not loaded or the combo has no row. The zero row's
+// unset ContextWindowMode is "min", so callers get the default mode.
+func comboStrategyFor(settings *db.SettingsData, comboName string) db.ComboStrategy {
+	if settings == nil || comboName == "" {
+		return db.ComboStrategy{}
+	}
+	return settings.ComboStrategies[comboName]
+}
+
+// comboSeatWindowRange walks one level of a combo's seat list and returns the
+// narrowest and widest context window its seats span, plus the narrowest max
+// output. The widest window is what "max" mode advertises; the narrowest is
+// what the default mode promises.
+//
+// A seat that is itself a combo name contributes *its own effective window*,
+// not just its leaves': upstream resolves the nested combo's mode before the
+// parent folds it (route.js comboSeatLimits calls resolveComboContextWindow on
+// each nested result). Folding raw leaves instead made a nested combo's "max"
+// or "custom" choice invisible to its parent, so a parent in min mode
+// advertised the nested combo's narrowest leaf even when the nested combo
+// promised more.
+//
+// Cycles are cut: a name already on the walk contributes nothing, which bounds
+// a self-referencing combo (upstream's `visiting` set).
+func (h *ChatHandler) comboSeatWindowRange(index comboIndex, seats []string, visiting map[string]bool, settings *db.SettingsData, cm map[string]*ModelInfo) (minWindow, maxWindow, maxOutput int) {
 	for _, seat := range seats {
 		if !strings.Contains(seat, "/") {
 			nested, ok := index[seat]
@@ -1132,31 +1274,38 @@ func (h *ChatHandler) minComboSeatLimits(index comboIndex, seats []string, visit
 				continue
 			}
 			visiting[seat] = true
-			nestedWindow, nestedMax := h.minComboSeatLimits(index, nested, visiting, cm)
+			nestedMin, nestedMax, nestedOut := h.comboSeatWindowRange(index, nested, visiting, settings, cm)
 			delete(visiting, seat)
-			contextWindow, maxOutput = foldTokenMinimum(contextWindow, maxOutput, nestedWindow, nestedMax)
+			ncs := comboStrategyFor(settings, seat)
+			effective := resolveComboContextWindow(ncs.ContextWindowMode, ncs.ContextWindow, nestedMin, nestedMax)
+			minWindow, maxWindow, maxOutput = foldWindowRange(minWindow, maxWindow, maxOutput, effective, nestedOut)
 			continue
 		}
 		if isNonLLMComboSeat(seat) {
 			continue
 		}
 		caps := h.comboSeatCapabilities(seat, cm)
-		contextWindow, maxOutput = foldTokenMinimum(contextWindow, maxOutput, caps.ContextWindow, caps.MaxOutput)
+		minWindow, maxWindow, maxOutput = foldWindowRange(minWindow, maxWindow, maxOutput, caps.ContextWindow, caps.MaxOutput)
 	}
-	return contextWindow, maxOutput
+	return minWindow, maxWindow, maxOutput
 }
 
-// foldTokenMinimum keeps the smallest positive value seen for each limit. Zero
-// means "unknown", so it never becomes the minimum and never suppresses a
-// value another seat does know.
-func foldTokenMinimum(currentWindow, currentMax, candidateWindow, candidateMax int) (int, int) {
-	if candidateWindow > 0 && (currentWindow == 0 || candidateWindow < currentWindow) {
-		currentWindow = candidateWindow
+// foldWindowRange widens the observed window range with one candidate and
+// narrows max output to the smallest positive value. Zero means "unknown", so
+// it never becomes a bound and never suppresses a value another seat knows.
+func foldWindowRange(minWindow, maxWindow, maxOutput, candidateWindow, candidateMax int) (int, int, int) {
+	if candidateWindow > 0 {
+		if minWindow == 0 || candidateWindow < minWindow {
+			minWindow = candidateWindow
+		}
+		if candidateWindow > maxWindow {
+			maxWindow = candidateWindow
+		}
 	}
-	if candidateMax > 0 && (currentMax == 0 || candidateMax < currentMax) {
-		currentMax = candidateMax
+	if candidateMax > 0 && (maxOutput == 0 || candidateMax < maxOutput) {
+		maxOutput = candidateMax
 	}
-	return currentWindow, currentMax
+	return minWindow, maxWindow, maxOutput
 }
 
 // appendCombos lists combo names with the union of their leaf capabilities,
@@ -1166,6 +1315,9 @@ func (h *ChatHandler) appendCombos(data []ModelInfoObject, seen map[string]bool)
 	if h.Repo == nil {
 		return data
 	}
+	// One settings read for the whole page: the per-combo window mode lives in
+	// comboStrategies, and reading it per combo is an N+1 on the ledger.
+	settings, _ := h.Repo.GetSettings()
 	var connMap map[string]*ModelInfo
 	if conns, err := h.Repo.GetProviderConnections("", false); err == nil {
 		connMap = make(map[string]*ModelInfo, len(conns)*4)
@@ -1215,7 +1367,7 @@ func (h *ChatHandler) appendCombos(data []ModelInfoObject, seen map[string]bool)
 		// seat can serve the request, so the window is the smallest one in the
 		// tree). A combo with no LLM seat at all publishes neither key rather
 		// than a guess.
-		contextWindow, maxOutput := h.comboSeatLimits(index, combo.Name, connMap)
+		contextWindow, maxOutput := h.comboSeatLimits(index, combo.Name, settings, connMap)
 		entry.ContextLength = optionalTokenLimit(contextWindow)
 		entry.MaxCompletionTokens = optionalTokenLimit(maxOutput)
 

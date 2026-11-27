@@ -94,6 +94,7 @@ var (
 type opencodeStableEntry struct {
 	id       string
 	lastUsed time.Time
+	uses     int
 }
 
 // StableOpenCodeSessionID returns one long-lived canonical session per key,
@@ -117,11 +118,12 @@ func StableOpenCodeSessionID(key string) string {
 	defer opencodeStableMu.Unlock()
 	if entry, ok := opencodeStableSessions[key]; ok && now.Sub(entry.lastUsed) < opencodeStableSessionTTL {
 		entry.lastUsed = now
+		entry.uses++
 		opencodeStableSessions[key] = entry
 		return entry.id
 	}
 	id := GenerateOpenCodeSessionID()
-	opencodeStableSessions[key] = opencodeStableEntry{id: id, lastUsed: now}
+	opencodeStableSessions[key] = opencodeStableEntry{id: id, lastUsed: now, uses: 1}
 	opencodeStableOrder = append(opencodeStableOrder, key)
 	for len(opencodeStableOrder) > opencodeStableSessionLimit {
 		oldest := opencodeStableOrder[0]
@@ -152,6 +154,20 @@ func ExpireStableOpenCodeSession(key, id string) bool {
 	return true
 }
 
+// StableOpenCodeSessionEstablished reports whether key currently holds id and
+// has already been reused across more than one request. A brand-new session
+// (uses == 1) has zero prior turns, so a 429 on its first request is an
+// egress-IP verdict rather than a spent session budget.
+func StableOpenCodeSessionEstablished(key, id string) bool {
+	if key == "" || id == "" {
+		return false
+	}
+	opencodeStableMu.Lock()
+	defer opencodeStableMu.Unlock()
+	entry, ok := opencodeStableSessions[key]
+	return ok && entry.id == id && entry.uses > 1
+}
+
 // descendingTimeHex renders the 12-hex session prefix: the low 48 bits of
 // ~(timeMs * 0x1000 + counter), exactly like the upstream CLI.
 func descendingTimeHex(timeMs, counter uint64) string {
@@ -175,6 +191,19 @@ func GenerateOpenCodeRequestID() string {
 	return "msg_" + hex.EncodeToString(timeBytes[:]) + unstableRandomBase62(14)
 }
 
+// opencodeBootNonce salts every derived session with a per-process random
+// value, so a gateway restart mints fresh upstream sessions instead of
+// resuming the risk buckets a previous process burned.
+//
+// It is a var so tests can pin it. A restart changing it is the intent, not a
+// side effect: the free tier accounts its quota per upstream session, and a
+// process that starts over should not inherit the previous one's spent budget.
+var opencodeBootNonce = func() [16]byte {
+	var nonce [16]byte
+	_, _ = rand.Read(nonce[:])
+	return nonce
+}()
+
 func TranslateOpenCodeSessionID(sessionID, clientTool string) string {
 	trimmed := strings.TrimSpace(sessionID)
 	if IsCanonicalOpenCodeSession(trimmed) {
@@ -186,6 +215,7 @@ func TranslateOpenCodeSessionID(sessionID, clientTool string) string {
 	}
 	h := sha256.New()
 	h.Write([]byte("opencode\x00" + tool + "\x00" + trimmed))
+	h.Write(opencodeBootNonce[:])
 	digest := h.Sum(nil)
 	// Keep the deterministic time component but pin the low 12 counter bits
 	// to the small value accepted by the OpenCode v2 free-tier gate.

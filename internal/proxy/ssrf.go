@@ -85,13 +85,26 @@ func IsPrivateIP(ip net.IP) bool {
 }
 
 // IsPrivateNetworkingAllowed reports whether connections to private/local IPs
-// are globally permitted via ALLOW_PRIVATE_NETWORKING=true/1.
+// are globally permitted via ALLOW_PRIVATE_NETWORKING.
+//
+// It defaults to TRUE: a gateway is normally run by an operator who controls
+// its upstreams, and self-hosted/LAN providers (ollama on loopback, a second
+// gateway on the LAN, a Tailscale peer) are a normal deployment rather than an
+// anomaly. Set ALLOW_PRIVATE_NETWORKING=false to restore the strict default,
+// which refuses private/reserved targets unless a request carries the
+// per-connection opt-in (WithAllowPrivateNetworking).
 func IsPrivateNetworkingAllowed() bool {
-	v := strings.TrimSpace(os.Getenv("ALLOW_PRIVATE_NETWORKING"))
-	if b, err := strconv.ParseBool(v); err == nil {
-		return b
+	v, ok := os.LookupEnv("ALLOW_PRIVATE_NETWORKING")
+	if !ok {
+		return true
 	}
-	return false
+	b, err := strconv.ParseBool(strings.TrimSpace(v))
+	if err != nil {
+		// An unparseable value is a configuration error; fail closed rather
+		// than silently re-enabling private dials.
+		return false
+	}
+	return b
 }
 
 // NewSafeDialer returns a *net.Dialer equipped with an active socket ControlContext
@@ -356,15 +369,32 @@ func ambientProxyAllowlist() *proxyAllowlist {
 // newSafeDialerForProxy returns NewSafeDialer's dialer with the given proxy
 // endpoints exempted from the private-IP guard. A nil allowlist behaves exactly
 // like NewSafeDialer.
+//
+// When strict is true the ALLOW_PRIVATE_NETWORKING and per-connection
+// WithAllowPrivateNetworking opt-outs are ignored: the dial refuses every
+// private/reserved address regardless of the operator's global setting. That is
+// the vision bridge's connect-time guard, which judges caller-supplied image
+// URLs and so cannot honour a setting that would let a private target through.
+// The ambient proxy endpoint is still exempted in both modes, so an operator's
+// egress proxy keeps working either way.
 func newSafeDialerForProxy(allow *proxyAllowlist) *net.Dialer {
+	return newSafeDialer(allow, false)
+}
+
+// newStrictSafeDialer is newSafeDialerForProxy with strict=true.
+func newStrictSafeDialer(allow *proxyAllowlist) *net.Dialer {
+	return newSafeDialer(allow, true)
+}
+
+func newSafeDialer(allow *proxyAllowlist, strict bool) *net.Dialer {
 	return &net.Dialer{
 		Timeout:   30 * time.Second,
 		KeepAlive: 30 * time.Second,
 		ControlContext: func(ctx context.Context, network, address string, c syscall.RawConn) error {
-			if IsPrivateNetworkingAllowed() {
+			if !strict && IsPrivateNetworkingAllowed() {
 				return nil
 			}
-			if IsPrivateNetworkingAllowedFor(ctx) {
+			if !strict && IsPrivateNetworkingAllowedFor(ctx) {
 				return nil
 			}
 			host, _, err := net.SplitHostPort(address)
@@ -399,22 +429,87 @@ func newSafeDialerForProxy(allow *proxyAllowlist) *net.Dialer {
 }
 
 // NewSafeTransport returns an *http.Transport configured with production pool
-// defaults and an active SSRF-filtering DialContext. t.Proxy is left nil so the
-// stdlib applies http.ProxyFromEnvironment, and the dialer permits whatever
-// endpoint that environment names.
+// defaults and an active SSRF-filtering DialContext. t.Proxy is
+// http.ProxyFromEnvironment so the operator's ambient egress (HTTP_PROXY /
+// HTTPS_PROXY / ALL_PROXY, including the values syncEnvFromViper lifts from
+// .env) applies, and the dialer permits whatever endpoint that environment
+// names. The stdlib does NOT consult the environment on its own: a *http.Transport
+// with Proxy nil dials direct, so leaving the field nil silently ignored the
+// operator's proxy (verified 2026-11-13: gateway with ALL_PROXY in .env egressed
+// direct on poolless connections).
 func NewSafeTransport() *http.Transport {
-	return NewSafeTransportForProxy("")
+	t := NewSafeTransportForProxy("")
+	t.Proxy = proxyFromEnvironment
+	return t
+}
+
+// NewStrictSafeTransport is NewSafeTransport with an unconditional private-IP
+// guard: the dial refuses loopback / RFC1918 / link-local / metadata addresses
+// no matter how ALLOW_PRIVATE_NETWORKING is set, so a caller-supplied URL
+// (the vision bridge's remote image fetch) cannot walk the gateway into the
+// internal network. It keeps the operator's egress proxy: t.Proxy is the
+// ambient resolver and the dialer exempts that proxy endpoint, so a local
+// CONNECT proxy or sidecar still works — only the private *target* is refused.
+func NewStrictSafeTransport() *http.Transport {
+	t := constants.DefaultHTTPTransportConfig.NewTransport()
+	t.Proxy = proxyFromEnvironment
+	t.DialContext = newStrictSafeDialer(ambientProxyAllowlist()).DialContext
+	return t
+}
+
+// NewDirectSafeTransport is NewSafeTransport with the proxy disabled: it dials
+// the target from the host's own address even when the environment names a
+// proxy. Only callers whose PURPOSE is escaping an ambient proxy —
+// FallbackTransport's direct leg and replayDirect — may use it; everything else
+// goes through NewSafeTransport so the operator's egress path is honoured.
+//
+// Deliberately built WITHOUT touching ambientProxyAllowlist: package-init
+// callers (directProxyClient) would otherwise fire http.ProxyFromEnvironment's
+// once-cache before main() ran viper's .env sync, freezing an empty ambient
+// view for the whole process. A transport that never proxies needs no proxy
+// endpoint allowlist, so the plain safe dialer is exact here.
+func NewDirectSafeTransport() *http.Transport {
+	t := constants.DefaultHTTPTransportConfig.NewTransport()
+	t.DialContext = newSafeDialerForProxy(nil).DialContext
+	return t
+}
+
+// DialableProxyScheme reports whether scheme names a proxy protocol the
+// standard transport can dial. Go's http.Transport speaks HTTP CONNECT
+// (http/https) and, natively, SOCKS5 (socks5/socks5h) — no external client and
+// no custom DialContext is involved.
+//
+// Callers use it to decide whether to install a proxy at all, so an
+// unrecognised scheme is refused where the URL is read rather than surfacing as
+// a dial-time failure after the connection has been committed to it.
+func DialableProxyScheme(scheme string) bool {
+	switch strings.ToLower(strings.TrimSpace(scheme)) {
+	case "http", "https", "socks5", "socks5h":
+		return true
+	}
+	return false
+}
+
+// ProxyURLDialable reports whether proxyURL names a scheme the standard
+// transport can dial.
+func ProxyURLDialable(proxyURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(proxyURL))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	return DialableProxyScheme(u.Scheme)
 }
 
 // NewSafeTransportForProxy returns NewSafeTransport's transport for a caller
 // that installs its own proxy: the proxy is set on the transport and its
-// endpoint is exempted from the private-IP guard. An empty or unparseable
-// proxyURL falls back to the ambient path, so a malformed pool URL cannot
-// silently turn into a direct dial.
+// endpoint is exempted from the private-IP guard. An empty, unparseable, or
+// undialable proxyURL falls back to the ambient path, so a malformed pool URL
+// cannot silently turn into a direct dial, and a scheme the transport cannot
+// speak is refused here instead of failing at dial time.
 func NewSafeTransportForProxy(proxyURL string) *http.Transport {
 	t := constants.DefaultHTTPTransportConfig.NewTransport()
 	if proxyURL != "" {
-		if u, err := url.Parse(proxyURL); err == nil && u.Host != "" {
+		if u, err := url.Parse(proxyURL); err == nil && u.Host != "" && DialableProxyScheme(u.Scheme) {
 			t.Proxy = http.ProxyURL(u)
 			t.DialContext = newSafeDialerForProxy(newProxyAllowlist(u.Host)).DialContext
 			return t

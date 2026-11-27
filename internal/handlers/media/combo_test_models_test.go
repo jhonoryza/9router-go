@@ -1,6 +1,8 @@
 package media
 
 import (
+	"context"
+
 	json "encoding/json/v2"
 	"io"
 	"net/http"
@@ -33,11 +35,11 @@ func TestHandleComboTestModels(t *testing.T) {
 	defer cleanup()
 
 	p1 := 1
-	if err := database.CreateProviderConnectionFull("conn-1", "testprov", "apikey", "testconn", &p1, `{"apiKey":"sk-1","baseUrl":"`+srv.URL+`"}`); err != nil {
+	if err := database.CreateProviderConnectionFull(context.Background(), "conn-1", "testprov", "apikey", "testconn", &p1, `{"apiKey":"sk-1","baseUrl":"`+srv.URL+`"}`); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := database.CreateCombo("test-combo", "test-combo", "llm", `["testprov/good-model", "testprov/bad-model"]`, "fallback"); err != nil {
+	if err := database.CreateCombo("test-combo", "test-combo", "llm", `["testprov/good-model", "testprov/bad-model"]`, "fallback", ""); err != nil {
 		t.Fatal(err)
 	}
 
@@ -116,7 +118,7 @@ func TestHandleComboTestModels(t *testing.T) {
 	})
 
 	t.Run("returns 400 when no models in request or combo", func(t *testing.T) {
-		_ = database.CreateCombo("empty-combo", "empty-combo", "llm", `[]`, "fallback")
+		_ = database.CreateCombo("empty-combo", "empty-combo", "llm", `[]`, "fallback", "")
 		req := httptest.NewRequest(http.MethodPost, "/api/combos/empty-combo/test-models", strings.NewReader(`{}`))
 		rec := httptest.NewRecorder()
 
@@ -138,7 +140,8 @@ func setupMediaTestDB(t testing.TB) (*db.Repo, func()) {
 		strategy TEXT DEFAULT 'fallback',
 		createdAt TEXT NOT NULL,
 		updatedAt TEXT NOT NULL,
-		matchRules TEXT DEFAULT ''
+		matchRules TEXT DEFAULT '',
+		customPrompt TEXT DEFAULT ''
 	)`)
 	if err != nil {
 		t.Fatalf("failed to create combos table: %v", err)

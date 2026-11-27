@@ -140,7 +140,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.27"
+          go-version: "1.27.4"
           cache: true
 
       - name: Warm the module cache (retried)
@@ -295,6 +295,7 @@ jobs:
             9router-go-darwin-arm64
             9router-go-windows-amd64.exe
             9router-go-tray-windows-amd64.exe
+            9router-go-android-arm64
             SHA256SUMS.txt
           body_path: /tmp/notes.md
           generate_release_notes: false

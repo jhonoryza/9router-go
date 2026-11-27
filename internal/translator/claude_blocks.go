@@ -15,39 +15,35 @@ const (
 	claudeBlockContainerUpload = "container_upload"
 )
 
-// contentfulBlocks are the block types that count as a message having content.
-// A message holding none of them is empty and gets dropped: Anthropic rejects
-// empty content, and forwarding one is worse. Anything the caller can
-// legitimately send ALONE must be listed — container_upload is exactly that:
-// a user turn whose only block is a file reference is valid input, and leaving
-// it out forwards `messages: []` to the provider.
-var contentfulBlocks = map[string]struct{}{
-	"tool_use":                 {},
-	claudeBlockToolResult:      {},
-	"image":                    {},
-	"document":                 {},
-	claudeBlockContainerUpload: {},
-	"redacted_thinking":        {},
+// knownEmptyBlock reports a block that carries nothing Anthropic will accept.
+// The rule is a denylist: only shapes the gateway can prove empty are dropped.
+// Anything else — container_upload, an inline-tools block, a type this release
+// has never seen — is content, because silently deleting it hides the failure
+// from both the caller and the log (design D1/D2).
+//
+// Text is empty when blank: Anthropic 400s on empty text, and a whitespace-only
+// turn carries nothing either.
+// Thinking is empty unless it carries a valid Claude signature, so unsigned
+// thinking is dropped while valid blank thinking survives.
+// A tool_result answers an assistant tool_use, so it keeps its turn alive
+// whatever it carries: dropping it would leave the tool_use unanswered and the
+// API rejects that pairing. A tool_use is never empty either, whatever its
+// input holds.
+func knownEmptyBlock(block map[string]any) bool {
+	bType, _ := block["type"].(string)
+	switch bType {
+	case claudeBlockText:
+		text, _ := block["text"].(string)
+		return strings.TrimSpace(text) == ""
+	case claudeBlockThinking:
+		sig, _ := block["signature"].(string)
+		return !IsValidClaudeSignature(sig)
+	}
+	return false
 }
 
 // isContentfulBlock reports whether one content block keeps its message alive.
-// Text counts only when it is not blank: an Anthropic 400s on empty text, and
-// a whitespace-only turn carries nothing either.
-// Thinking blocks count only when carrying a valid Claude signature, ensuring
-// invalid/unsigned thinking blocks are dropped while valid blank thinking survives.
-func isContentfulBlock(block map[string]any) bool {
-	bType, _ := block["type"].(string)
-	if bType == claudeBlockText {
-		text, _ := block["text"].(string)
-		return strings.TrimSpace(text) != ""
-	}
-	if bType == claudeBlockThinking {
-		sig, _ := block["signature"].(string)
-		return IsValidClaudeSignature(sig)
-	}
-	_, ok := contentfulBlocks[bType]
-	return ok
-}
+func isContentfulBlock(block map[string]any) bool { return !knownEmptyBlock(block) }
 
 // isContentfulContent reports whether a message's `content` holds anything
 // worth forwarding. Both wire shapes count: a bare string and a single content
@@ -86,15 +82,23 @@ func markLastCacheableBlock(content []any) bool {
 	return false
 }
 
-// markFinalToolResults caches the tool loop's final tool results.
+// markFinalToolResults caches the tail of the conversation.
 //
-// A tool loop's request ends with the results of the last assistant turn's
-// tool calls — after that turn's breakpoint — so they are billed as uncached
-// input and only written to the cache by the *next* request, which appends to
-// them. While the 4-marker budget has room, a 5m breakpoint on that final user
-// turn caches them now and the next step reads them. A turn that already holds a
-// marker is left alone, so re-anchoring stays idempotent.
-func markFinalToolResults(req map[string]any) bool {
+// A request ends after the head breakpoints (last system block, last tool), so
+// its tail — the tool loop's final results, or a user's latest message — sits
+// past the last breakpoint and is billed as uncached input. While the 4-marker
+// budget has room, a 5m breakpoint on the final user turn writes that tail now
+// so the next request reads it instead of paying for it again. A turn that
+// already holds a marker is left alone, so re-anchoring stays idempotent.
+//
+// A typed user tail is normally left alone: it holds one message, and paying
+// for that at full price beats writing it at 1.25x. On a long conversation the
+// tail is the conversation, though — a session that wakes after the 5m window
+// re-bills its whole history at full price on every request that ends in text.
+// Past typedTailCacheMinBody the tail earns the breakpoint too.
+const typedTailCacheMinBody = 200_000
+
+func markFinalToolResults(req map[string]any, bodyLen int) bool {
 	messages, ok := req["messages"].([]any)
 	if !ok || len(messages) == 0 {
 		return false
@@ -108,9 +112,17 @@ func markFinalToolResults(req map[string]any) bool {
 	}
 	content, ok := last["content"].([]any)
 	if !ok {
-		return false
+		if bodyLen < typedTailCacheMinBody {
+			return false
+		}
+		text, isText := last["content"].(string)
+		if !isText || strings.TrimSpace(text) == "" {
+			return false
+		}
+		content = []any{map[string]any{"type": "text", "text": text}}
+		last["content"] = content
 	}
-	hasResult, hasMarker := false, false
+	hasResult := false
 	for _, bRaw := range content {
 		block, ok := bRaw.(map[string]any)
 		if !ok {
@@ -120,10 +132,10 @@ func markFinalToolResults(req map[string]any) bool {
 			hasResult = true
 		}
 		if block["cache_control"] != nil {
-			hasMarker = true
+			return false
 		}
 	}
-	if !hasResult || hasMarker {
+	if !hasResult && bodyLen < typedTailCacheMinBody {
 		return false
 	}
 	if countCacheControlBlocks(req) >= cacheControlMarkerBudget {

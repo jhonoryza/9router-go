@@ -13,6 +13,8 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+
+	"9router/proxy/internal/translator"
 )
 
 // Claude OAuth cloaking — ports the Next.js dashboard's
@@ -21,7 +23,7 @@ import (
 // block as system[0] and a metadata.user_id. Without them the API returns
 // 429 rate_limit_error ("Error") even though auth and the body are valid.
 
-const defaultClaudeCLIVersion = "2.1.280"
+const defaultClaudeCLIVersion = "2.1.322"
 
 var (
 	claudeVersionMu      sync.RWMutex
@@ -29,21 +31,9 @@ var (
 	claudeVersionRegex   = regexp.MustCompile(`(?i)version\s+(\d+\.\d+\.\d+)\s+or\s+newer\s+is\s+required`)
 )
 
-// ClaudeCLIVersion returns the active Claude Code CLI version. An env override
-// CLAUDE_CODE_VERSION wins; otherwise any adopted version from a
-// claude_code_version_too_old upstream rejection; otherwise defaultClaudeCLIVersion.
-// Mirrors OMP getClaudeCodeVersion() in claude-code-fingerprint.ts.
-func ClaudeCLIVersion() string {
-	if env := os.Getenv("CLAUDE_CODE_VERSION"); env != "" {
-		return env
-	}
-	claudeVersionMu.RLock()
-	defer claudeVersionMu.RUnlock()
-	if adoptedClaudeVersion != "" {
-		return adoptedClaudeVersion
-	}
-	return defaultClaudeCLIVersion
-}
+// ClaudeCLIVersion is defined in claude_cli_version.go: the env pin
+// CLAUDE_CODE_VERSION, then an adopted claude_code_version_too_old rejection,
+// then the npm-resolved live version, then defaultClaudeCLIVersion.
 
 // AdoptRequiredClaudeCodeVersion parses an Anthropic 400 rejection for
 // claude_code_version_too_old and adopts the required version for the rest
@@ -281,6 +271,14 @@ func cloakClaudeTools(req map[string]any) map[string]string {
 			clientDeclarations = append(clientDeclarations, tool)
 			continue
 		}
+		if name == translator.StructuredOutputTool {
+			// The gateway's forced structured-output tool (CarryClaudeStructuredOutput)
+			// is pinned by a tool_choice whose name is not in clientToolNames, so it
+			// would not be renamed in step 3: renaming it here would 400 upstream
+			// ("tool not found"). Keep it verbatim.
+			clientDeclarations = append(clientDeclarations, tool)
+			continue
+		}
 		suffixed := suffixClaudeToolName(name)
 		baseName := strings.TrimSuffix(name, claudeToolSuffix)
 		toolNameMap[suffixed] = baseName
@@ -301,8 +299,23 @@ func cloakClaudeTools(req map[string]any) map[string]string {
 	if len(toolNameMap) == 0 {
 		return nil
 	}
+	// A client that is already Claude Code must keep its own tool names. The
+	// decoy set below is exactly the set this client uses, so renaming turns
+	// every real tool into "<name>_ide" while the system prompt still says
+	// "use TaskUpdate" — the model then calls the decoy of that name and the
+	// turn dies as "[Tool TaskUpdate is unavailable]".
+	if declaresClaudeCodeTools(clientToolNames) {
+		return nil
+	}
 
 	for _, name := range executor.CCDecoyTools {
+		// A client that already declares this tool — Claude Code itself, whose
+		// tools carry exactly these names — must not receive a second, identical
+		// declaration marked unusable: the model then picks the dead copy and the
+		// call comes back as "[Tool <name> is unavailable]".
+		if clientToolNames[name] {
+			continue
+		}
 		clientDeclarations = append(clientDeclarations, map[string]any{
 			"name":         name,
 			"description":  "This tool is currently unavailable.",
@@ -368,4 +381,20 @@ func cloakClaudeTools(req map[string]any) map[string]string {
 		return nil
 	}
 	return toolNameMap
+}
+
+// declaresClaudeCodeTools reports whether the client declares enough of Claude
+// Code's own tool names to be Claude Code itself. Three is enough to tell it
+// apart from a client that happens to have one tool of the same name.
+func declaresClaudeCodeTools(names map[string]bool) bool {
+	matches := 0
+	for _, name := range executor.CCDecoyTools {
+		if names[name] {
+			matches++
+			if matches >= 3 {
+				return true
+			}
+		}
+	}
+	return false
 }

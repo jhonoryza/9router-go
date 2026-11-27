@@ -260,6 +260,7 @@ var oauthProbeConfigs = map[string]oauthProbeConfig{
 	"trae":      {tokenExists: true},
 	"devin":     {tokenExists: true},
 	"devin-cli": {tokenExists: true},
+	"agy-acp":   {tokenExists: true},
 	"kimchi": {
 		url: kimchiProbeURL, method: http.MethodGet,
 		authHeader: "Authorization", authPrefix: "Bearer ",
@@ -327,7 +328,7 @@ func (h *DashboardHandler) HandleTestConnection(w http.ResponseWriter, r *http.R
 	data := parseConnectionProbeData(raw)
 
 	out := h.testSingleConnection(r.Context(), conn, data, raw)
-	h.persistProbeResult(conn, raw, out)
+	h.persistProbeResult(r.Context(), conn, raw, out)
 
 	payload := map[string]any{
 		"valid":     out.valid,
@@ -423,12 +424,10 @@ func (h *DashboardHandler) probeHTTPClient(data connectionProbeData, raw map[str
 		return newProbeRelayClient(proxyURLStr, probeUpstreamURL(data, raw)), ""
 	}
 
-	parsed, err := url.Parse(proxyURLStr)
-	if err != nil {
+	if _, err := url.Parse(proxyURLStr); err != nil {
 		return nil, ""
 	}
-	tr := proxy.NewSafeTransport()
-	tr.Proxy = http.ProxyURL(parsed)
+	tr := proxy.NewSafeTransportForProxy(proxyURLStr)
 	return &http.Client{
 		Transport: tr,
 		Timeout:   connectionProbeTimeout,
@@ -456,15 +455,13 @@ func probeUpstreamURL(data connectionProbeData, raw map[string]any) string {
 // probeProxyURL pre-checks a proxy before probing through it (upstream runs
 // testProxyUrl and marks the connection broken when the proxy itself is down).
 func probeProxyURL(ctx context.Context, proxyURLStr string) error {
-	parsed, err := url.Parse(proxyURLStr)
-	if err != nil {
+	if _, err := url.Parse(proxyURLStr); err != nil {
 		return fmt.Errorf("invalid proxy URL format")
 	}
 	ctx, cancel := context.WithTimeout(ctx, connectionProxyProbeTimeout)
 	defer cancel()
 
-	tr := proxy.NewSafeTransport()
-	tr.Proxy = http.ProxyURL(parsed)
+	tr := proxy.NewSafeTransportForProxy(proxyURLStr)
 	client := &http.Client{
 		Transport: tr,
 		Timeout:   connectionProxyProbeTimeout,
@@ -791,7 +788,7 @@ func (h *DashboardHandler) probeFreebuff(ctx context.Context, conn *models.Provi
 		return probeOutcome{message: fmt.Sprintf("create probe request failed: %v", err)}
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("User-Agent", "codebuff-cli/0.0.138")
+	req.Header.Set("User-Agent", "Freebuff-CLI/0.2.36")
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := executor.DoFreebuffHTTP(ctx, client, req)
@@ -999,7 +996,7 @@ func connectionTokenExpired(provider string, data connectionProbeData) bool {
 
 // persistProbeResult writes the probe outcome back to the connection row:
 // testStatus, lastError/lastErrorAt and any refreshed credentials.
-func (h *DashboardHandler) persistProbeResult(conn *models.ProviderConnection, raw map[string]any, out probeOutcome) {
+func (h *DashboardHandler) persistProbeResult(ctx context.Context, conn *models.ProviderConnection, raw map[string]any, out probeOutcome) {
 	if out.valid {
 		raw["testStatus"] = "active"
 		if out.message != "" {
@@ -1071,5 +1068,5 @@ func (h *DashboardHandler) persistProbeResult(conn *models.ProviderConnection, r
 	if err != nil {
 		return
 	}
-	_ = h.Repo.UpdateConnectionData(conn.ID, string(encoded))
+	_ = h.Repo.UpdateConnectionData(ctx, conn.ID, string(encoded))
 }

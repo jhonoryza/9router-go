@@ -3,6 +3,7 @@ package executor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -276,8 +277,30 @@ func isGroqGPTOSSModel(model string) bool {
 	return strings.Contains(lower, "gpt-oss")
 }
 
+// applyToolNameAlias rewrites req.Body to alias tool names that violate the
+// upstream's function-name constraint (over 64 chars, or carrying a char
+// outside [A-Za-z0-9_-]) for the providers that enforce it, and returns the
+// fitted body and map for response restoration. If the provider does not
+// enforce the limit or no name violates it, req.Body is unchanged and a nil map
+// is returned. translator.UsesToolNameHash is the single source of truth for
+// which providers that is (openai, azure, azure-openai, azure-ai).
+func applyToolNameAlias(req *Request) ([]byte, map[string]string) {
+	if !translator.UsesToolNameHash(req.Provider) {
+		return req.Body, nil
+	}
+	return translator.FitToolNamesForProvider(req.Body, req.Provider)
+}
+
 // ForwardOpenAI sends an OpenAI-format request and writes the response.
 func ForwardOpenAI(w http.ResponseWriter, req *Request) error {
+	// Alias tool names the upstream would reject (over 64 chars, or carrying a
+	// char outside [A-Za-z0-9_-]). OmniRoute #20258 spec:
+	// `${safePrefix}_${sha256(name)[:12]}`.
+	fittedBody, toolNameMap := applyToolNameAlias(req)
+	if len(toolNameMap) > 0 {
+		req.Body = fittedBody
+		req.ToolNameMap = mergeToolNameMaps(req.ToolNameMap, toolNameMap)
+	}
 	// Provider-scoped param rules from upstream paramSupport strip unsupported
 	// params on the outgoing body (executors/default.js:91). The openai rule
 	// renames max_tokens because current OpenAI models answer 400 "Use
@@ -298,7 +321,35 @@ func ForwardOpenAI(w http.ResponseWriter, req *Request) error {
 		// declared maxOutput from the capability registry, capped at Ark's 4096.
 		req.Body = clampVolcengineArkGLM5OutputTokens(req.Provider, req.Body)
 	}
-	resp, err := proxy.ForwardOpenAI(req.Ctx, req.Client, req.Config, req.APIKey, req.Body, req.IsStream)
+	body := req.Body
+	if isMistralVibeRequest(req) {
+		// ForwardMistral normally does this before calling us; the guard keeps
+		// direct callers (tests and internal relays) on the same wire contract.
+		body = normalizeMistralVibeRequest(body)
+		if req.OnUpstreamError == nil {
+			req.OnUpstreamError = func(status int, detail []byte) ([]byte, bool) {
+				if status != http.StatusBadRequest && status != http.StatusUnprocessableEntity {
+					return nil, false
+				}
+				return snapMistralVibeReasoningEffort(body, detail)
+			}
+		}
+	}
+	// The response body is transferred to bodyCloser below, not leaked here.
+	resp, err := proxy.ForwardOpenAI(req.Ctx, req.Client, req.Config, req.APIKey, body, req.IsStream) //nolint:bodyclose
+	if err != nil && req.OnUpstreamError != nil {
+		// Non-2xx answers arrive as a typed UpstreamError with the body already
+		// captured. A provider-scoped hook may repair a fixable param; replay
+		// at most once, then fall through to the original error.
+		var upstreamErr *proxy.UpstreamError
+		if errors.As(err, &upstreamErr) {
+			if rewritten, ok := req.OnUpstreamError(upstreamErr.StatusCode, upstreamErr.Body); ok {
+				req.OnUpstreamError = nil
+				body = rewritten
+				resp, err = proxy.ForwardOpenAI(req.Ctx, req.Client, req.Config, req.APIKey, body, req.IsStream) //nolint:bodyclose
+			}
+		}
+	}
 	if err != nil {
 		return fmt.Errorf("ForwardOpenAI upstream: %w", err)
 	}
@@ -341,6 +392,11 @@ func ForwardOpenAI(w http.ResponseWriter, req *Request) error {
 				if rerr != nil {
 					return fmt.Errorf("read upstream body: %w", rerr)
 				}
+				if isMistralVibeRequest(req) {
+					full := append(head, rest...)
+					full = normalizeMistralVibeCompletion(full)
+					return jsonResponse(req.Ctx, w, bytes.NewReader(full), req.TranslateResp, req.ResponseBuf)
+				}
 				return jsonResponse(req.Ctx, w, bytes.NewReader(append(head, rest...)), req.TranslateResp, req.ResponseBuf)
 			}
 		}
@@ -366,6 +422,14 @@ func ForwardOpenAI(w http.ResponseWriter, req *Request) error {
 		decloaked := DecloakClaudeResponseBody(raw, req.ToolNameMap)
 		return jsonResponse(req.Ctx, w, bytes.NewReader(decloaked), req.TranslateResp, req.ResponseBuf)
 	}
+	if isMistralVibeRequest(req) {
+		raw, rerr := io.ReadAll(io.LimitReader(resp.Body, constants.MaxUpstreamBodyBytes))
+		if rerr != nil {
+			return fmt.Errorf("read upstream body: %w", rerr)
+		}
+		raw = normalizeMistralVibeCompletion(raw)
+		return jsonResponse(req.Ctx, w, bytes.NewReader(raw), req.TranslateResp, req.ResponseBuf)
+	}
 	return jsonResponse(req.Ctx, w, resp.Body, req.TranslateResp, req.ResponseBuf)
 }
 
@@ -378,6 +442,7 @@ func execSSEStream(w http.ResponseWriter, upstream io.Reader, req *Request) erro
 		W: w, Upstream: upstream, Translate: req.TranslateResp, StartTime: startTime,
 		TTFT: req.TTFT, Buf: req.ResponseBuf, Ctx: req.Ctx, ToolNameMap: req.ToolNameMap,
 		LiftReasoningAliases: req.LiftReasoningAliases,
+		MistralVibe:          isMistralVibeRequest(req),
 	})
 }
 
@@ -403,6 +468,9 @@ type sseStreamOpts struct {
 	// LiftReasoningAliases patches passthrough deltas to expose alias-shaped
 	// thinking as reasoning_content (opencode quirk).
 	LiftReasoningAliases bool
+	// MistralVibe enables GLM content-part normalization and tool-call finish
+	// repair on the /v1/chat/completions wire.
+	MistralVibe bool
 }
 
 // sseStream pipes SSE chunks to client with optional format translation.
@@ -419,6 +487,11 @@ func sseStream(o sseStreamOpts) error {
 	// because translateResponse describes a Claude client, which a Responses
 	// client never sets.
 	if translator.NeedsResponsesBridge(ctx) {
+		if o.MistralVibe {
+			o.Upstream = &mistralVibeSSEPatchReader{
+				src: o.Upstream, patcher: &mistralVibeStreamPatcher{},
+			}
+		}
 		return streamChatToResponses(o)
 	}
 
@@ -508,6 +581,9 @@ func sseStream(o sseStreamOpts) error {
 		// the  closing tag can be split across chunk boundaries.
 		composerDecoder := &composerThinkingDecoder{}
 		patchers = append(patchers, composerDecoder.Process)
+		if o.MistralVibe {
+			patchers = append(patchers, (&mistralVibeStreamPatcher{}).Process)
+		}
 		var streamUsage *translator.OpenAIUsage
 		return proxy.SSECopy(hw, upstream, flusher, func(chunk []byte) {
 			markTTFT(&Request{TTFT: ttft, StartTime: startTime}, startTime)
@@ -585,6 +661,13 @@ func captureUsageFromSSEChunk(ctx context.Context, acc *translator.OpenAIUsage, 
 		trimmed = trimmed[:maxUsageFrame]
 	}
 	if !bytes.Contains(trimmed, []byte("data:")) {
+		return acc
+	}
+	// Every parser the scan feeds requires the JSON `"usage"` key, so a chunk
+	// without the substring cannot yield usage. The check is what keeps this
+	// cheap: without it, each read pays a fresh ScanStream — a new 64KB
+	// scanner buffer per call — on content chunks that never carry usage.
+	if !bytes.Contains(trimmed, []byte(`"usage"`)) {
 		return acc
 	}
 	_ = proxy.ScanStream(bytes.NewReader(trimmed), func(payload []byte) {

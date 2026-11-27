@@ -23,6 +23,7 @@ import (
 	"9router/proxy/internal/log"
 	"9router/proxy/internal/models"
 	"9router/proxy/internal/providers"
+	"9router/proxy/internal/proxy/executor"
 )
 
 // Live model discovery for /v1/models, ported from the upstream
@@ -86,6 +87,10 @@ type LiveModel struct {
 	ContextLength int
 	MaxOutput     int
 	Capabilities  *LiveCapabilities
+	// CompletionChat is Mistral's capabilities.completion_chat flag. Nil means
+	// the feed did not state one; false marks an embedding/OCR/speech model
+	// that must not appear in the Vibe chat catalog.
+	CompletionChat *bool
 	// LimitsAuthoritative marks a catalogue whose ContextLength/MaxOutput are
 	// the provider's own numbers for this exact model, not a best guess. They
 	// then outrank the static substring table, which only knows model families
@@ -263,10 +268,14 @@ func kiroFingerprintHeaders(seed, accessToken string) map[string]string {
 	}
 }
 
+// kiroRegion returns the region the q.* host is queried in. The ARN's region
+// is only used when the host actually serves it; anything else falls back to
+// us-east-1, because splicing an unserved region into the hostname makes the
+// catalog request NXDOMAIN.
 func kiroRegion(profileArn string) string {
 	parts := strings.Split(profileArn, ":")
 	if len(parts) >= 4 && parts[3] != "" {
-		return parts[3]
+		return providers.KiroCatalogRegion(parts[3])
 	}
 	return kiroDefaultRegion
 }
@@ -443,6 +452,9 @@ func (h *ChatHandler) fetchGrokCLILiveCatalog(ctx context.Context, conn *models.
 // fetchCompatibleNodeModels ports upstream fetchCompatibleModelIds: a custom
 // node without configured models is asked directly (`GET <baseUrl>/models`),
 // which is how a node can publish models its custom-model rows do not cover.
+// The node's own feed is the authoritative source for its windows — the same
+// parser the provider feeds use keeps context_length/limit.context, so a custom
+// endpoint never budgets against the static family guess when it stated a limit.
 func (h *ChatHandler) fetchCompatibleNodeModels(ctx context.Context, conn *models.ProviderConnection, connData *shared.ConnectionData, providerID string) []LiveModel {
 	apiKey := connData.APIKey
 	if apiKey == "" {
@@ -507,35 +519,7 @@ func (h *ChatHandler) fetchCompatibleNodeModels(ctx context.Context, conn *model
 	if err != nil {
 		return nil
 	}
-	return parseOpenAIStyleModelIDs(body)
-}
-
-// parseOpenAIStyleModelIDs reads the `data`/`models` array every OpenAI-style
-// upstream returns, keeping the first occurrence of each id.
-func parseOpenAIStyleModelIDs(body []byte) []LiveModel {
-	var payload struct {
-		Data   []map[string]any `json:"data"`
-		Models []map[string]any `json:"models"`
-	}
-	if json.Unmarshal(body, &payload) != nil {
-		return nil
-	}
-	entries := payload.Data
-	if len(entries) == 0 {
-		entries = payload.Models
-	}
-
-	seen := make(map[string]bool, len(entries))
-	out := make([]LiveModel, 0, len(entries))
-	for _, entry := range entries {
-		id := firstNonEmptyString(entry, "id", "name", "model")
-		if id == "" || seen[id] {
-			continue
-		}
-		seen[id] = true
-		out = append(out, LiveModel{ID: id})
-	}
-	return out
+	return parseModelsFeedLiveModels(body)
 }
 
 // CompatibleNodeModelsURL derives a compatible node's catalogue endpoint from
@@ -724,4 +708,160 @@ func parseAnthropicLiveModels(body []byte) []LiveModel {
 		out = append(out, LiveModel{ID: id})
 	}
 	return out
+}
+
+// fetchQoderLiveCatalog publishes the account's own Qoder model list on
+// /v1/models. Upstream's routableQoderModels is built from the same signed
+// catalog and keeps enable:false keys, because the IDE hides those keys but
+// the chat endpoint still accepts them. The gateway previously only shipped
+// static aliases here, so a newly released Qoder model never appeared until
+// someone shipped a code update.
+func (h *ChatHandler) fetchQoderLiveCatalog(ctx context.Context, conn *models.ProviderConnection, connData *shared.ConnectionData, token string) []LiveModel {
+	if token == "" {
+		return nil
+	}
+	psd := connData.ProviderSpecificData
+	userID := qoderLivePSDString(psd, "userId", "user_id", "id")
+	machineID := qoderLivePSDString(psd, "machineId", "machine_id")
+
+	alias := conn.Provider
+	if providers.ResolveAlias(alias) == "qoder-cn" {
+		alias = "qoder-cn"
+	}
+	endpoints := executor.QoderEndpointsFor(alias)
+	do := qoderLiveDoer()
+
+	if executor.IsQoderPAT(token) {
+		jobToken, err := executor.ExchangeQoderJobToken(ctx, do, endpoints.JobTokenExchangeURL, token)
+		if err != nil || jobToken == "" {
+			return nil
+		}
+		token = jobToken
+		if userID == "" {
+			userID = executor.FetchQoderUserID(ctx, do, endpoints.UserInfoURL, token)
+		}
+	}
+	if userID == "" {
+		return nil
+	}
+
+	modelListURL := endpoints.ModelListURLForToken(token)
+	creds := executor.QoderCosyCreds{UserID: userID, AuthToken: token, MachineID: machineID}
+	headers, err := executor.BuildQoderCosyHeaders(nil, modelListURL, creds)
+	if err != nil {
+		return nil
+	}
+	status, body, err := do(ctx, http.MethodGet, modelListURL, headers, nil)
+	if err != nil || status < 200 || status >= 300 {
+		return nil
+	}
+	var parsed struct {
+		Chat []struct {
+			Key             string `json:"key"`
+			DisplayName     string `json:"display_name"`
+			Enable          *bool  `json:"enable"`
+			MaxInputTokens  any    `json:"max_input_tokens"`
+			MaxOutputTokens any    `json:"max_output_tokens"`
+			IsVL            bool   `json:"is_vl"`
+			IsReasoning     bool   `json:"is_reasoning"`
+		} `json:"chat"`
+	}
+	if json.Unmarshal(body, &parsed) != nil {
+		return nil
+	}
+
+	seen := make(map[string]bool, len(parsed.Chat)+2)
+	out := make([]LiveModel, 0, len(parsed.Chat)+2)
+	add := func(id, name string, ctxLen, maxOutput int, vision, reasoning bool) {
+		if id == "" || seen[id] {
+			return
+		}
+		seen[id] = true
+		if name == "" {
+			name = id
+		}
+		caps := &LiveCapabilities{Vision: vision, ContextWindow: ctxLen, MaxOutput: maxOutput}
+		if reasoning {
+			caps.ThinkingLevels = []string{"high"}
+		}
+		out = append(out, LiveModel{
+			ID:                  id,
+			Name:                name,
+			ContextLength:       ctxLen,
+			MaxOutput:           maxOutput,
+			Capabilities:        caps,
+			LimitsAuthoritative: ctxLen > 0 && maxOutput > 0,
+		})
+	}
+	for _, entry := range parsed.Chat {
+		if entry.Key == "" {
+			continue
+		}
+		add(entry.Key, entry.DisplayName,
+			qoderLiveIntOr(entry.MaxInputTokens, 131072),
+			qoderLiveIntOr(entry.MaxOutputTokens, 0),
+			entry.IsVL, entry.IsReasoning)
+	}
+	// Upstream keeps these two aliases routable even when the account's
+	// catalog omits them; they are not new models, only stable keys.
+	add("smodel", "Sonus", 131072, 0, false, false)
+	add("cmodel", "Cantus", 131072, 0, false, false)
+	return out
+}
+
+func qoderLivePSDString(psd map[string]any, keys ...string) string {
+	for _, key := range keys {
+		if s, ok := psd[key].(string); ok && s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func qoderLiveIntOr(v any, fallback int) int {
+	switch n := v.(type) {
+	case float64:
+		if n > 0 {
+			return int(n)
+		}
+	case float32:
+		if n > 0 {
+			return int(n)
+		}
+	case int:
+		if n > 0 {
+			return n
+		}
+	case int64:
+		if n > 0 {
+			return int(n)
+		}
+	}
+	return fallback
+}
+
+func qoderLiveDoer() executor.QoderDoer {
+	return func(ctx context.Context, method, rawURL string, headers map[string]string, body []byte) (int, []byte, error) {
+		reqCtx, cancel := context.WithTimeout(ctx, liveCatalogFastHTTP)
+		defer cancel()
+		var reader io.Reader
+		if len(body) > 0 {
+			reader = strings.NewReader(string(body))
+		}
+		req, err := http.NewRequestWithContext(reqCtx, method, rawURL, reader)
+		if err != nil {
+			return 0, nil, err
+		}
+		for key, value := range headers {
+			req.Header.Set(key, value)
+		}
+		client := &http.Client{Timeout: liveCatalogFastHTTP}
+		resp, err := client.Do(req)
+		if err != nil {
+			return 0, nil, err
+		}
+		defer func() { _ = resp.Body.Close() }()
+		data, err := io.ReadAll(resp.Body)
+		return resp.StatusCode, data, err
+	}
 }

@@ -6,11 +6,13 @@
   // bulk turn off empty / on available, quota hide/show via settings,
   // and per-connection refresh/toggle/delete actions.
   import { onMount } from 'svelte'
+  import ClaudeCacheTtl from './quota/ClaudeCacheTtl.svelte'
   import {
     api,
     type CodexResetCredit,
     type ConnectionUsageResponse,
     type GLMResetCard,
+    type MiniMaxCheckinResult,
     type ProviderConnection,
   } from '../api/client'
   import {
@@ -19,6 +21,7 @@
     getResetCreditWindowTitle,
     newResetCreditIdempotencyKey,
   } from '../lib/codexResetCredit'
+  import { formatPlanExpiry, getPlanBadge, planLabel } from '../lib/planBadge'
   import { PROVIDER_CATALOG } from '../lib/providers'
   import { copyToClipboard } from '../lib/clipboard'
   import { emailPrivacy, formatEmailLabel } from '../lib/privacy'
@@ -99,9 +102,11 @@
   let quotaData = $state<Record<string, QuotaEntry>>({})
   let quotaLoading = $state<Record<string, boolean>>({})
   let quotaErrors = $state<Record<string, string>>({})
+  // MiniMax Code daily check-in: last outcome per account + per-row busy flag.
+  let minimaxCheckins = $state<Record<string, MiniMaxCheckinResult>>({})
+  let minimaxCheckinBusy = $state<Record<string, boolean>>({})
   let autoRefresh = $state(true)
   let hasHydratedAutoRefresh = $state(false)
-  let lastUpdated = $state<Date | null>(null)
   let refreshingAll = $state(false)
   let countdown = $state(60)
   let connectionsLoading = $state(true)
@@ -261,7 +266,6 @@
       },
       onComplete: () => {
         if (quotaCycleController === controller) quotaCycleController = null
-        lastUpdated = new Date()
         refreshingAll = false
       },
     })
@@ -320,6 +324,14 @@
     return null
   }
 
+  // planBadgeOf reads the plan block off one connection's usage response. The
+  // tier and, where the provider reports one, its end date are not quota
+  // windows, so they are drawn as a badge in the card header rather than as a
+  // row in the table. Only Codex carries an expiry: Anthropic's OAuth profile
+  // reports the seat and never when it lapses.
+  function planBadgeOf(connectionId: string) {
+    return getPlanBadge(quotaData[connectionId]?.raw)
+  }
   function getCodexResetCreditCount(quota?: QuotaEntry): number {
     const value = (quota?.raw as { resetCredits?: { availableCount?: unknown } } | undefined)?.resetCredits?.availableCount
     const count = typeof value === 'number' ? value : Number(value)
@@ -633,7 +645,7 @@
   }
 
   function isActiveConn(conn: ProviderConnection): boolean {
-    return conn.isActive === 1 || conn.isActive === true
+    return conn.isActive === 1
   }
 
   function getConnectionLabel(conn: ProviderConnectionLike): string | null {
@@ -712,7 +724,44 @@
 
   async function refreshProvider(connectionId: string, provider: string): Promise<void> {
     await fetchQuota(connectionId, provider, { force: true })
-    lastUpdated = new Date()
+  }
+
+  // MiniMax Code daily check-in (magpie's /checkin). The background loop claims
+  // every 30 minutes when enabled; this reads the last outcome and lets the
+  // operator claim one account right away.
+  async function loadMiniMaxCheckins(): Promise<void> {
+    try {
+      const res = await api.getMiniMaxCheckins()
+      minimaxCheckins = res.checkins || {}
+    } catch {
+      // The ledger is best-effort; a missing file just means no outcome yet.
+    }
+  }
+
+  async function checkInMiniMaxNow(conn: ProviderConnection): Promise<void> {
+    if (minimaxCheckinBusy[conn.id]) return
+    minimaxCheckinBusy = { ...minimaxCheckinBusy, [conn.id]: true }
+    try {
+      const result = await api.miniMaxCheckinNow(conn.id)
+      minimaxCheckins = { ...minimaxCheckins, [conn.id]: result }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      minimaxCheckins = {
+        ...minimaxCheckins,
+        [conn.id]: {
+          outcome: 'failed',
+          credit: 0,
+          streak: 0,
+          message,
+          provider: conn.provider,
+          account: conn.name || conn.email || conn.id,
+          accountId: conn.id,
+          checkedAt: new Date().toISOString(),
+        },
+      }
+    } finally {
+      minimaxCheckinBusy = { ...minimaxCheckinBusy, [conn.id]: false }
+    }
   }
 
   async function refreshAll(force = false): Promise<void> {
@@ -867,12 +916,12 @@
   // ─── Derived ───────────────────────────────────────────────────────────────
   let sortedConnections = $derived.by<ProviderConnection[]>(() =>
     sortVisibleConnections(
-      connections as ProviderConnectionLike[],
+      connections,
       quotaData,
       expiringFirst,
       providerFilter,
       quotaSortMode,
-    ) as ProviderConnection[],
+    ),
   )
 
   // Group the sorted rows by provider so the tracker reads as collapsible
@@ -1028,6 +1077,7 @@
       connectionsLoading = false
       initialLoadDone = true
       await fetchQuotasFor(visibleConnections, visibleConnections)
+      void loadMiniMaxCheckins()
     })()
 
     // Pause auto-refresh when tab hidden (Page Visibility API)
@@ -1118,7 +1168,7 @@
         <button
           type="button"
           onclick={() => (providerMenuOpen = !providerMenuOpen)}
-          class="flex h-8 items-center justify-between gap-1 rounded-lg border border-border-subtle bg-surface-2 px-2 text-xs text-text-main transition-colors hover:bg-surface-3"
+          class="flex h-11 sm:h-8 items-center justify-between gap-1 rounded-lg border border-border-subtle bg-surface-2 px-2 text-xs text-text-main transition-colors hover:bg-surface-3"
           aria-haspopup="menu"
           aria-expanded={providerMenuOpen}
           title="Filter quota providers"
@@ -1199,7 +1249,7 @@
       <select
         bind:value={accountFilter}
         onchange={handleAccountFilterChange}
-        class="h-8 rounded-lg border border-border-subtle bg-surface-2 px-2 text-xs text-text-main outline-none transition-colors hover:bg-surface-3"
+        class="h-11 sm:h-8 rounded-lg border border-border-subtle bg-surface-2 px-2 text-xs text-text-main outline-none transition-colors hover:bg-surface-3"
         aria-label="Filter accounts by status"
       >
         {#each ACCOUNT_FILTER_OPTIONS as option (option.value)}
@@ -1211,7 +1261,7 @@
       {#if providerFilter === 'codex'}
         <select
           bind:value={quotaSortMode}
-          class="h-8 rounded-lg border border-border-subtle bg-surface-2 px-2 text-xs text-text-main outline-none transition-colors hover:bg-surface-3"
+          class="h-11 sm:h-8 rounded-lg border border-border-subtle bg-surface-2 px-2 text-xs text-text-main outline-none transition-colors hover:bg-surface-3"
           aria-label="Sort Codex quotas by remaining"
         >
           {#each QUOTA_SORT_OPTIONS as option (option.value)}
@@ -1329,6 +1379,11 @@
             </span>
           </button>
           {#if !groupCollapsed[group.provider]}
+            {#if group.provider === 'claude'}
+              <div class="mb-3">
+                <ClaudeCacheTtl />
+              </div>
+            {/if}
             <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
               {#each group.connections as conn (conn.id)}
         {@const isActive = isActiveConn(conn)}
@@ -1371,6 +1426,34 @@
                   {#if getConnectionSecondaryLabel(conn)}
                     <p class="truncate text-[11px] text-text-muted/80">{formatEmailLabel(getConnectionSecondaryLabel(conn), $emailPrivacy)}</p>
                   {/if}
+                  {#if conn.provider === 'codex' || conn.provider === 'claude'}
+                    {@const badge = planBadgeOf(conn.id)}
+                    {@const tierLabel = planLabel(badge?.plan)}
+                    {@const expiry = formatPlanExpiry(badge?.expiresAt)}
+                    {#if tierLabel || expiry.absolute}
+                      <p
+                        data-plan-badge
+                        class="mt-0.5 flex flex-wrap items-center gap-x-1.5 text-[11px] text-text-muted/80"
+                      >
+                        {#if tierLabel}
+                          <span
+                            class="rounded-full bg-violet-500/10 px-2 py-0.5 text-[10px] font-semibold text-violet-600 dark:text-violet-300"
+                            title="Plan tier"
+                          >
+                            {tierLabel}
+                          </span>
+                        {/if}
+                        {#if expiry.absolute}
+                          <span title={expiry.expired ? 'This plan has ended' : 'Plan end date'}>
+                            {expiry.expired ? 'Ended' : 'Renews by'} {expiry.absolute}
+                            {#if expiry.relative}
+                              <span class="text-text-muted/60">· in {expiry.relative}</span>
+                            {/if}
+                          </span>
+                        {/if}
+                      </p>
+                    {/if}
+                  {/if}
                   {#if conn.provider === 'kiro'}
                     <div class="mt-1 flex flex-wrap items-center gap-1">
                       <span class="rounded-full bg-brand-500/10 px-2 py-0.5 text-[10px] font-semibold text-brand-600 dark:text-brand-300">
@@ -1400,7 +1483,7 @@
                           type="button"
                           onclick={() => copyArn(profileArn, conn.id)}
                           title={profileArn}
-                          class="inline-flex max-w-full items-center gap-1 rounded-full border border-border-subtle px-2 py-0.5 text-[10px] text-text-muted transition-colors hover:text-primary cursor-pointer"
+                          class="inline-flex max-w-full items-center gap-1 rounded-full border border-border-subtle px-2.5 py-2 sm:py-0.5 text-[10px] text-text-muted transition-colors hover:text-primary cursor-pointer"
                         >
                           <span class="material-symbols-outlined text-[12px]">
                             {copiedArnId === conn.id ? 'check' : 'content_copy'}
@@ -1413,7 +1496,7 @@
                 </div>
               </div>
 
-              <div class="flex shrink-0 items-center gap-1">
+              <div class="flex shrink-0 items-center gap-2 sm:gap-1">
                 {#if conn.provider === 'codex' || conn.provider === 'claude'}
                   {@const resetCreditCount = getCodexResetCreditCount(quota)}
                   <button
@@ -1424,7 +1507,7 @@
                     title={resetCreditCount > 0
                       ? `Redeem a ${conn.provider === 'claude' ? 'Claude' : 'Codex'} reset credit (${resetCreditCount} available)`
                       : `Check ${conn.provider === 'claude' ? 'Claude' : 'Codex'} reset credits`}
-                    class="flex h-8 min-w-10 items-center justify-center gap-1 rounded-lg border px-2 text-[11px] font-medium tabular-nums transition-colors disabled:cursor-not-allowed disabled:opacity-60 {resetCreditCount > 0 ? 'border-primary/30 bg-primary/5 text-primary hover:bg-primary/10' : 'border-border-subtle bg-surface-2 text-text-muted'}"
+                    class="flex h-11 sm:h-8 min-w-10 items-center justify-center gap-1 rounded-lg border px-2 text-[11px] font-medium tabular-nums transition-colors disabled:cursor-not-allowed disabled:opacity-60 {resetCreditCount > 0 ? 'border-primary/30 bg-primary/5 text-primary hover:bg-primary/10' : 'border-border-subtle bg-surface-2 text-text-muted'}"
                   >
                     <span class="material-symbols-outlined text-[15px]">restart_alt</span>
                     <span>{resetCreditCount}</span>
@@ -1442,10 +1525,39 @@
                     title={resetCardCount > 0
                       ? `Redeem a GLM reset card (${resetCardCount} available)`
                       : 'Check GLM reset cards'}
-                    class="flex h-8 min-w-10 items-center justify-center gap-1 rounded-lg border px-2 text-[11px] font-medium tabular-nums transition-colors disabled:cursor-not-allowed disabled:opacity-60 {resetCardCount > 0 ? 'border-primary/30 bg-primary/5 text-primary hover:bg-primary/10' : 'border-border-subtle bg-surface-2 text-text-muted'}"
+                    class="flex h-11 sm:h-8 min-w-10 items-center justify-center gap-1 rounded-lg border px-2 text-[11px] font-medium tabular-nums transition-colors disabled:cursor-not-allowed disabled:opacity-60 {resetCardCount > 0 ? 'border-primary/30 bg-primary/5 text-primary hover:bg-primary/10' : 'border-border-subtle bg-surface-2 text-text-muted'}"
                   >
                     <span class="material-symbols-outlined text-[15px]">restart_alt</span>
                     <span>{resetCardCount}</span>
+                  </button>
+                {/if}
+
+                {#if (conn.provider === 'minimax-code' || conn.provider === 'minimax-code-global') && conn.authType === 'oauth'}
+                  {@const ci = minimaxCheckins[conn.id]}
+                  {@const ciBusy = minimaxCheckinBusy[conn.id] === true}
+                  {@const ciLabel = ci
+                    ? ci.outcome === 'claimed' || ci.outcome === 'done'
+                      ? `+${ci.credit}`
+                      : ci.outcome
+                    : 'Check in'}
+                  <button
+                    type="button"
+                    disabled={isLoading || rowBusy || ciBusy}
+                    onclick={() => checkInMiniMaxNow(conn)}
+                    aria-label="MiniMax Code daily check-in"
+                    title={ci
+                      ? `Daily check-in: ${ci.outcome}${ci.streak ? `, streak ${ci.streak}` : ''}${ci.message ? ` — ${ci.message}` : ''}`
+                      : "Claim today's MiniMax Code check-in"}
+                    class="flex h-11 sm:h-8 min-w-10 items-center justify-center gap-1 rounded-lg border px-2 text-[11px] font-medium tabular-nums transition-colors disabled:cursor-not-allowed disabled:opacity-60 {ci && (ci.outcome === 'claimed' || ci.outcome === 'done')
+                      ? 'border-primary/30 bg-primary/5 text-primary hover:bg-primary/10'
+                      : ci && ci.outcome === 'failed'
+                        ? 'border-red-500/30 bg-red-500/5 text-red-600 dark:text-red-400'
+                        : 'border-border-subtle bg-surface-2 text-text-muted'}"
+                  >
+                    <span class="material-symbols-outlined text-[15px] {ciBusy ? 'animate-spin' : ''}">
+                      {ciBusy ? 'progress_activity' : 'event_available'}
+                    </span>
+                    <span>{ciLabel}</span>
                   </button>
                 {/if}
 
@@ -1463,7 +1575,7 @@
                     onclick={() => toggleAutoPing(conn.id, conn.provider, !isAutoPingActive)}
                     title={AUTO_PING_TOOLTIPS[conn.provider]}
                     aria-label="Toggle auto-ping"
-                    class="flex h-8 w-8 items-center justify-center rounded-lg transition-colors hover:bg-surface-3 cursor-pointer {isAutoPingActive ? 'text-primary' : 'text-text-muted'}"
+                    class="tap-target flex h-11 sm:h-8 w-8 items-center justify-center rounded-lg transition-colors hover:bg-surface-3 cursor-pointer {isAutoPingActive ? 'text-primary' : 'text-text-muted'}"
                   >
                     <span class="material-symbols-outlined text-[18px]">bolt</span>
                   </button>
@@ -1472,7 +1584,7 @@
                     onclick={() => (autoPingEditing = conn)}
                     title="Auto-ping schedule"
                     aria-label="Configure auto-ping schedule"
-                    class="flex h-8 w-8 items-center justify-center rounded-lg transition-colors hover:bg-surface-3 cursor-pointer {hasSchedule
+                    class="tap-target flex h-11 sm:h-8 w-8 items-center justify-center rounded-lg transition-colors hover:bg-surface-3 cursor-pointer {hasSchedule
                       ? 'text-primary'
                       : 'text-text-muted'}"
                   >
@@ -1487,7 +1599,7 @@
                   disabled={isLoading || rowBusy}
                   aria-label="Refresh quota"
                   title="Refresh quota"
-                  class="flex h-8 w-8 items-center justify-center rounded-lg text-text-muted transition-colors hover:bg-surface-3 hover:text-text-main disabled:opacity-50 cursor-pointer"
+                  class="tap-target flex h-11 sm:h-8 w-8 items-center justify-center rounded-lg text-text-muted transition-colors hover:bg-surface-3 hover:text-text-main disabled:opacity-50 cursor-pointer"
                 >
                   <span
                     class="material-symbols-outlined text-[18px] {isLoading
@@ -1503,7 +1615,7 @@
                   disabled={rowBusy}
                   aria-label="Edit connection"
                   title="Edit connection"
-                  class="flex h-8 w-8 items-center justify-center rounded-lg text-text-muted transition-colors hover:bg-surface-3 hover:text-primary disabled:opacity-50 cursor-pointer"
+                  class="tap-target flex h-11 sm:h-8 w-8 items-center justify-center rounded-lg text-text-muted transition-colors hover:bg-surface-3 hover:text-primary disabled:opacity-50 cursor-pointer"
                 >
                   <span class="material-symbols-outlined text-[18px]">edit</span>
                 </button>
@@ -1515,7 +1627,7 @@
                   disabled={rowBusy}
                   aria-label="Delete connection"
                   title="Delete connection"
-                  class="flex h-8 w-8 items-center justify-center rounded-lg text-text-muted transition-colors hover:bg-red-500/10 hover:text-red-500 disabled:opacity-50 cursor-pointer"
+                  class="tap-target flex h-11 sm:h-8 w-8 items-center justify-center rounded-lg text-text-muted transition-colors hover:bg-red-500/10 hover:text-red-500 disabled:opacity-50 cursor-pointer"
                 >
                   <span
                     class="material-symbols-outlined text-[18px] {deletingId === conn.id
@@ -1644,7 +1756,7 @@
             type="button"
             onclick={() => (page = 1)}
             disabled={pagination.page <= 1 || connectionsLoading || refreshingAll}
-            class="flex h-8 items-center rounded-lg border border-border-subtle px-3 text-xs text-text-main transition-colors hover:bg-surface-3 disabled:cursor-not-allowed disabled:opacity-40"
+            class="flex h-11 sm:h-8 items-center rounded-lg border border-border-subtle px-3 text-xs text-text-main transition-colors hover:bg-surface-3 disabled:cursor-not-allowed disabled:opacity-40"
           >
             First Page
           </button>
@@ -1653,7 +1765,7 @@
             onclick={() => (page = Math.max(1, page - 1))}
             disabled={pagination.page <= 1 || connectionsLoading || refreshingAll}
             aria-label="Previous accounts page"
-            class="flex h-8 w-8 items-center justify-center rounded-lg border border-border-subtle text-text-main transition-colors hover:bg-surface-3 disabled:cursor-not-allowed disabled:opacity-40"
+            class="tap-target flex h-11 sm:h-8 w-8 items-center justify-center rounded-lg border border-border-subtle text-text-main transition-colors hover:bg-surface-3 disabled:cursor-not-allowed disabled:opacity-40"
           >
             <span class="material-symbols-outlined text-[16px]">chevron_left</span>
           </button>
@@ -1662,7 +1774,7 @@
             onclick={() => (page = Math.min(pagination.totalPages, page + 1))}
             disabled={pagination.page >= pagination.totalPages || connectionsLoading || refreshingAll}
             aria-label="Next accounts page"
-            class="flex h-8 w-8 items-center justify-center rounded-lg border border-border-subtle text-text-main transition-colors hover:bg-surface-3 disabled:cursor-not-allowed disabled:opacity-40"
+            class="tap-target flex h-11 sm:h-8 w-8 items-center justify-center rounded-lg border border-border-subtle text-text-main transition-colors hover:bg-surface-3 disabled:cursor-not-allowed disabled:opacity-40"
           >
             <span class="material-symbols-outlined text-[16px]">chevron_right</span>
           </button>
@@ -1670,7 +1782,7 @@
             type="button"
             onclick={() => (page = pagination.totalPages)}
             disabled={pagination.page >= pagination.totalPages || connectionsLoading || refreshingAll}
-            class="flex h-8 items-center rounded-lg border border-border-subtle px-3 text-xs text-text-main transition-colors hover:bg-surface-3 disabled:cursor-not-allowed disabled:opacity-40"
+            class="flex h-11 sm:h-8 items-center rounded-lg border border-border-subtle px-3 text-xs text-text-main transition-colors hover:bg-surface-3 disabled:cursor-not-allowed disabled:opacity-40"
           >
             Last Page
           </button>
@@ -1693,7 +1805,7 @@
 {#if autoPingEditing}
   <AutoPingScheduleModal
     open
-    connectionName={autoPingEditing.name}
+    connectionName={autoPingEditing.name ?? undefined}
     reactive={autoPingMaps[autoPingEditing.provider as AutoPingProvider]?.[autoPingEditing.id] ===
       true}
     schedule={(autoPingSchedules[autoPingEditing.provider as AutoPingProvider]?.[

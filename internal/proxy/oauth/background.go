@@ -32,6 +32,7 @@ const (
 var sensitiveProviders = map[string]bool{
 	"antigravity": true,
 	"gemini-cli":  true,
+	"agy-acp":     true,
 }
 
 var (
@@ -230,7 +231,7 @@ func refreshBackgroundConnection(ctx context.Context, repo *db.Repo, c Connectio
 		log.Printf("[BG_TOKEN_REFRESH] marshal failed conn=%s: %v", c.ID, err)
 		return
 	}
-	if err := repo.UpdateConnectionData(c.ID, string(merged)); err != nil {
+	if err := repo.UpdateConnectionData(ctx, c.ID, string(merged)); err != nil {
 		log.Printf("[BG_TOKEN_REFRESH] persist failed conn=%s: %v", c.ID, err)
 		return
 	}

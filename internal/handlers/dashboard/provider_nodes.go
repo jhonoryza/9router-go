@@ -20,6 +20,7 @@ import (
 	"9router/proxy/internal/handlerutil"
 	"9router/proxy/internal/models"
 	"9router/proxy/internal/providers"
+	"9router/proxy/internal/proxy"
 )
 
 // ProviderNodeResponse is the JSON representation of a provider node with unpacked data fields.
@@ -157,15 +158,26 @@ func (h *DashboardHandler) HandleCreateProviderNode(w http.ResponseWriter, r *ht
 		handlerutil.WriteJSONError(w, http.StatusBadRequest, "name is required")
 		return
 	}
-	if req.Prefix == "" {
-		handlerutil.WriteJSONError(w, http.StatusBadRequest, "prefix is required")
-		return
+	nodeType := req.Type
+	if nodeType == "" {
+		nodeType = "openai-compatible"
 	}
 	// A prefix is the alias every model this node serves is published under, so
 	// two owners of one prefix is not a cosmetic clash: resolution walks the
 	// registry aliases first, so a node claiming `gh` shadows GitHub Copilot
 	// entirely and its models answer from the wrong upstream. Refuse rather
 	// than let the operator discover it from a misrouted request.
+	//
+	// Leaving it blank is allowed for the chat-compatible providers: the node
+	// then publishes its models under its own id (models_list falls back to
+	// the provider id when no prefix is registered), so nothing resolves to an
+	// empty namespace. custom-embedding keeps the requirement — its catalog is
+	// addressed as `<prefix>/<model>` everywhere and a blank prefix would make
+	// two embedding nodes indistinguishable.
+	if req.Prefix == "" && nodeType == "custom-embedding" {
+		handlerutil.WriteJSONError(w, http.StatusBadRequest, "prefix is required")
+		return
+	}
 	if conflict := h.providerNodePrefixConflict(req.Prefix, ""); conflict != "" {
 		handlerutil.WriteJSON(w, http.StatusConflict, map[string]any{
 			"error":    "Prefix \"" + req.Prefix + "\" is already used by " + conflict + ". Choose a different prefix.",
@@ -174,11 +186,6 @@ func (h *DashboardHandler) HandleCreateProviderNode(w http.ResponseWriter, r *ht
 			"conflict": conflict,
 		})
 		return
-	}
-
-	nodeType := req.Type
-	if nodeType == "" {
-		nodeType = "openai-compatible"
 	}
 
 	apiType := req.APIType
@@ -203,15 +210,14 @@ func (h *DashboardHandler) HandleCreateProviderNode(w http.ResponseWriter, r *ht
 	}
 	// The same URL gate HandleValidateProviderNode applies, and it runs after the
 	// default is filled in so a body that omits baseUrl (which means "the
-	// provider's own endpoint") is not refused for having none. Without it a node
-	// pointing at a cloud-metadata or RFC1918 address is stored and only refused
-	// later, when a chat request dials it — the write succeeds, the operator sees
-	// a working provider row, and the first request fails with a dial error naming
-	// an address the operator never typed. A share link can carry an arbitrary
-	// url=, so this is the one path where an untrusted string reaches the node
-	// table. The socket-level guard still backs it up (chat/resolution.go builds
-	// its client from proxy.NewSafeTransport), but a refusal at write time is the
-	// one the operator can act on.
+	// provider's own endpoint") is not refused for having none. Cloud metadata
+	// is always refused. A private/LAN base URL is refused only while the
+	// operator has switched private networking off
+	// (ALLOW_PRIVATE_NETWORKING=false): with it on — the default — a self-hosted
+	// or LAN provider is a normal upstream and this write gate is the only check
+	// its base URL passes. The dial-time socket guard is NOT a backstop while the
+	// switch is on: proxy.NewSafeTransport's ControlContext returns before it
+	// examines any address, so it refuses nothing on this path.
 	if !isValidHTTPURL(req.BaseURL) {
 		handlerutil.WriteJSONError(w, http.StatusBadRequest, "Base URL must be an absolute http(s) URL")
 		return
@@ -220,7 +226,7 @@ func (h *DashboardHandler) HandleCreateProviderNode(w http.ResponseWriter, r *ht
 		handlerutil.WriteJSONError(w, http.StatusBadRequest, "Base URL is not allowed")
 		return
 	}
-	if !nodeRequestIsLocal(r) {
+	if !nodeRequestIsLocal(r) && !proxy.IsPrivateNetworkingAllowed() {
 		if err := handlerutil.AssertPublicURL(req.BaseURL); err != nil {
 			handlerutil.WriteJSONError(w, http.StatusBadRequest, "Base URL is not allowed")
 			return
@@ -229,6 +235,13 @@ func (h *DashboardHandler) HandleCreateProviderNode(w http.ResponseWriter, r *ht
 	id, suffix, ok := h.resolveProviderNodeID(w, nodeType, apiType, req.URLSuffix, "")
 	if !ok {
 		return
+	}
+	// A blank prefix is filled only now, because the value it is filled from —
+	// the URL suffix — is not settled until the id resolves above. The conflict
+	// guard already ran on any prefix the operator typed; this call checks the
+	// derived one, and never rewrites a prefix they chose.
+	if nodeType != "custom-embedding" {
+		req.Prefix = h.fillBlankPrefix(req.Prefix, suffix, "")
 	}
 
 	dataBytes, _ := json.Marshal(map[string]any{
@@ -314,7 +327,13 @@ func (h *DashboardHandler) HandleUpdateProviderNode(w http.ResponseWriter, r *ht
 		handlerutil.WriteJSONError(w, http.StatusBadRequest, "name is required")
 		return
 	}
-	if prefix == "" {
+	nodeType := ""
+	if node.Type != nil {
+		nodeType = *node.Type
+	}
+	// Same rule as create: the chat-compatible providers may leave the prefix
+	// blank and publish under the node id; custom-embedding still needs one.
+	if prefix == "" && nodeType == "custom-embedding" {
 		handlerutil.WriteJSONError(w, http.StatusBadRequest, "prefix is required")
 		return
 	}
@@ -331,10 +350,6 @@ func (h *DashboardHandler) HandleUpdateProviderNode(w http.ResponseWriter, r *ht
 			"conflict": conflict,
 		})
 		return
-	}
-	nodeType := ""
-	if node.Type != nil {
-		nodeType = *node.Type
 	}
 	if nodeType == "openai-compatible" && req.APIType != "chat" && req.APIType != "responses" && req.APIType != customjson.APIType {
 		handlerutil.WriteJSONError(w, http.StatusBadRequest, "invalid OpenAI compatible API type")
@@ -384,6 +399,12 @@ func (h *DashboardHandler) HandleUpdateProviderNode(w http.ResponseWriter, r *ht
 	if !ok {
 		return
 	}
+	// Same fill as create, once the suffix is settled. excludeID is the node
+	// being edited: its own stored prefix must not read as a collision with
+	// itself when the derived value happens to equal what it already carries.
+	if nodeType != "custom-embedding" {
+		prefix = h.fillBlankPrefix(prefix, suffix, id)
+	}
 
 	dataBytes, _ := json.Marshal(map[string]any{
 		"prefix":     prefix,
@@ -396,7 +417,7 @@ func (h *DashboardHandler) HandleUpdateProviderNode(w http.ResponseWriter, r *ht
 		handlerutil.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	syncNodeConnections(h, renamedID, prefix, apiType, nodeType, baseURL, name, customJSON)
+	syncNodeConnections(r.Context(), h, renamedID, prefix, apiType, nodeType, baseURL, name, customJSON)
 	handlerutil.WriteJSON(w, http.StatusOK, map[string]any{
 		"node": ProviderNodeResponse{
 			ID:                 updated.ID,
@@ -417,7 +438,7 @@ func (h *DashboardHandler) HandleUpdateProviderNode(w http.ResponseWriter, r *ht
 // syncNodeConnections propagates edited node fields into the
 // providerSpecificData of every attached connection, mirroring upstream
 // updateProviderConnection calls after updateProviderNode.
-func syncNodeConnections(h *DashboardHandler, nodeID, prefix, apiType, nodeType, baseURL, nodeName string, customJSON jsontext.Value) {
+func syncNodeConnections(ctx context.Context, h *DashboardHandler, nodeID, prefix, apiType, nodeType, baseURL, nodeName string, customJSON jsontext.Value) {
 	conns, err := h.Repo.GetProviderConnections(nodeID, false)
 	if err != nil || len(conns) == 0 {
 		return
@@ -459,7 +480,7 @@ func syncNodeConnections(h *DashboardHandler, nodeID, prefix, apiType, nodeType,
 		if err != nil {
 			continue
 		}
-		_ = h.Repo.UpdateConnectionData(conn.ID, string(dataBytes))
+		_ = h.Repo.UpdateConnectionData(ctx, conn.ID, string(dataBytes))
 	}
 }
 
@@ -535,8 +556,12 @@ func (h *DashboardHandler) HandleValidateProviderNode(w http.ResponseWriter, r *
 	}
 
 	// SSRF guard for remote callers; loopback peers keep self-hosted nodes
-	// (e.g. ollama-local) reachable, mirroring upstream isLocalRequest.
-	if !nodeRequestIsLocal(r) {
+	// (e.g. ollama-local) reachable, mirroring upstream isLocalRequest. The
+	// guard is skipped when the operator has private networking on (the
+	// default) — a LAN/self-hosted endpoint is a normal upstream then, and this
+	// write gate is the only check it passes. The dial-time socket guard is
+	// inactive while the switch is on, so it re-checks nothing here.
+	if !nodeRequestIsLocal(r) && !proxy.IsPrivateNetworkingAllowed() {
 		if err := handlerutil.AssertPublicURL(baseURL); err != nil {
 			writeNodeValidation(w, map[string]any{"valid": false, "error": "URL not allowed"})
 			return
@@ -850,13 +875,13 @@ func (h *DashboardHandler) providerNodePrefixConflict(prefix, excludeID string) 
 		return ""
 	}
 	// A registry alias wins resolution over any node, so claiming one is the
-	// more damaging of the two collisions and is checked first.
-	if _, taken := providers.ProviderAliasMap[prefix]; taken {
-		return "provider alias \"" + prefix + "\""
-	}
-	// A canonical registry id is published under itself when it has no alias,
-	// so it is an owner too.
-	if _, taken := providers.KnownProviders[prefix]; taken {
+	// more damaging of the two collisions and is checked first. Membership is
+	// read from the same set the dashboard receives, so the suggestion the
+	// client shows and the refusal here can never disagree.
+	if providers.IsReservedProviderPrefix(prefix) {
+		if _, alias := providers.ProviderAliasMap[prefix]; alias {
+			return "provider alias \"" + prefix + "\""
+		}
 		return "provider \"" + prefix + "\""
 	}
 	nodes, err := h.Repo.GetProviderNodes()
