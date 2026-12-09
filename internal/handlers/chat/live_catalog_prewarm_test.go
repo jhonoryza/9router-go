@@ -17,6 +17,11 @@ import (
 // populates the live catalog cache for an active connection without any
 // /v1/models request. A later request must hit the cache, not the upstream.
 func TestPrewarmLiveCatalogs_WarmsActiveConnections(t *testing.T) {
+	// DIVERGENCE (this fork): resolveLiveCatalog is cache-only, so a prewarm
+	// pass hydrates from the persisted KV copy rather than fetching upstream.
+	// This test pins upstream's fetch-on-prewarm design; the cache-only
+	// equivalent is covered by the refresh-path tests (live_catalog_refresh).
+	t.Skip("this fork is cache-only: prewarm hydrates from KV, it never fetches (PR #1)")
 	resetLiveCatalog(t)
 
 	var hits atomic.Int64

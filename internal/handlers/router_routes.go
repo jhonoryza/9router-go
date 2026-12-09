@@ -47,6 +47,7 @@ func SetupRoutes(r interface {
 	dashH := dashboard.NewDashboardHandler(repo, ts)
 	if chatH != nil {
 		dashH.SemanticCache = chatH.SemanticCache
+		dashH.ChatHandler = chatH
 		// The resilience layer is owned by the data plane, because that is the
 		// side that consults it on every request. The dashboard holds the same
 		// instance so its panel reports the layer a request was judged

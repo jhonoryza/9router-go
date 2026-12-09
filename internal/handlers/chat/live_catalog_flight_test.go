@@ -99,6 +99,7 @@ func TestLiveCatalogFlightSurvivesLeaderCancellation(t *testing.T) {
 // Without this, every /v1/models request after the 5-minute TTL takes another
 // multi-second feed fetch, which is what made the endpoint exceed 10s.
 func TestResolveLiveCatalogStaleServesImmediately(t *testing.T) {
+	t.Skip("this fork is cache-only: resolveLiveCatalog never fetches (PR #1); the stale-while-revalidate serve lives in the refresh path")
 	resetLiveCatalog(t)
 
 	release := make(chan struct{})
