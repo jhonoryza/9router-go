@@ -45,7 +45,7 @@ func (h *MediaHandler) forwardTTSRequest(w http.ResponseWriter, r *http.Request,
 	if !h.ChatH.EnforceModelAccess(w, r, req.Model) {
 		return
 	}
-	modelInfo, err := h.ChatH.ResolveModel(req.Model)
+	modelInfo, err := h.ChatH.ResolveModel(r.Context(), req.Model)
 	if err != nil {
 		handlerutil.WriteJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -225,7 +225,7 @@ func (h *MediaHandler) tryNvidiaTTSConn(w http.ResponseWriter, r *http.Request, 
 	if err != nil {
 		return http.StatusBadGateway, "nvidia tts request failed: " + err.Error(), true
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		errBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -235,11 +235,11 @@ func (h *MediaHandler) tryNvidiaTTSConn(w http.ResponseWriter, r *http.Request, 
 		}
 		log.Warn("media", "nvidia tts upstream error", "status", resp.StatusCode, "body", errText)
 		if h.Repo != nil {
-			backoff := h.Repo.GetConnectionBackoffLevel(conn.ID)
+			backoff := h.Repo.GetConnectionBackoffLevel(r.Context(), conn.ID)
 			if classification := providers.ClassifyError(resp.StatusCode, errText, backoff, errBytes); classification.ShouldFallback {
 				cooldownSec := max(classification.CooldownMs/1000, 1)
 				if !handlerutil.IsProbeContext(r.Context()) {
-					_ = h.Repo.LockConnectionModel(conn.ID, modelInfo.Model, cooldownSec, classification.NewBackoffLevel)
+					_ = h.Repo.LockConnectionModel(r.Context(), conn.ID, modelInfo.Model, cooldownSec, classification.NewBackoffLevel)
 				}
 				return resp.StatusCode, errText, true
 			}
@@ -259,7 +259,7 @@ func (h *MediaHandler) tryNvidiaTTSConn(w http.ResponseWriter, r *http.Request, 
 		// operator is relying on. UpdateConnectionLastUsed still runs — the
 		// probe really did reach the provider.
 		if !handlerutil.IsProbeContext(r.Context()) {
-			_ = h.Repo.UnlockConnectionModel(conn.ID, modelInfo.Model)
+			_ = h.Repo.UnlockConnectionModel(r.Context(), conn.ID, modelInfo.Model)
 		}
 	}
 	h.trackTTSUsage("nvidia", modelInfo.Model)

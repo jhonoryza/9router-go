@@ -374,9 +374,16 @@ jobs:
   # report names itself in the checks list, and so a flaky assertion and a
   # real race do not hide behind each other in one log.
   #
-  # -count=1 defeats the cache so every PR re-runs it. -timeout 10m matches
-  # the integration job: -race is roughly an order of magnitude slower than an
-  # un-raced build, and internal/handlers/chat alone takes ~50s without it.
+  # -count=1 defeats the cache so every PR re-runs it. -timeout 20m: the
+  # per-package ceiling has to clear the slowest package on the slowest
+  # runner, not the average one. internal/handlers/chat measured 407s,
+  # 589.8s and 590.7s under -race on 2026-11-26 (three runners, commits on
+  # main), so 10m left 1.6% headroom and timed out on slower-than-average
+  # machines (PR #1481's red Race detector run is that timeout, not a
+  # race). 20m restores a 2x margin over the worst observed time and still
+  # bounds a genuine hang. -race is roughly an order of magnitude slower
+  # than an un-raced build, and internal/handlers/chat alone takes ~100s
+  # without it.
   race:
     name: Race detector
     runs-on: ubuntu-latest
@@ -403,7 +410,7 @@ jobs:
           cache: true
 
       - name: Test with race detector
-        run: go test -race -count=1 -timeout 10m ./...
+        run: go test -race -count=1 -timeout 20m ./...
   # ROADMAP §4 asks for a coverage profile CI publishes *and* a non-regression
   # rule; until now the suite produced neither. The profile is the artifact; the
   # rule is scripts/coverage-gate.sh comparing the total against
@@ -435,8 +442,20 @@ jobs:
       # `-covermode=atomic` even without -race: the default `set` mode is
       # undefined under concurrent execution, and several packages run tests in
       # parallel, which would make the total vary between runs for no reason.
+      #
+      # `-coverpkg=./...` is load-bearing: without it, the packages that import
+      # `internal/daemon` are compiled in two different configurations during
+      # one `go test ./...` (instrumented for cmd/9router-go's own test binary,
+      # plain for every other test binary that imports it), and the second
+      # link fails with
+      #   link: fingerprint mismatch: 9router/proxy/internal/daemon has X,
+      #   import from 9router/proxy/cmd/9router-go expecting Y
+      # listing all packages once makes every build share one configuration.
+      # This is not cache-related: the pristine tree with a cold build cache
+      # and this exact command fails the same way.
+      # Fix: #1767.
       - name: Test with coverage
-        run: go test -count=1 -covermode=atomic -coverprofile=coverage.out ./...
+        run: go test -count=1 -covermode=atomic -coverpkg=./... -coverprofile=coverage.out ./...
       - name: Coverage gate
         run: bash scripts/coverage-gate.sh coverage.out
       # Published so a reviewer can see *which* functions moved, not just that

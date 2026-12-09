@@ -1,11 +1,8 @@
 
 <script lang="ts">
   import { onMount } from 'svelte'
-  import { api, type APIKey, type JailbreakDoc, type JailbreakImportEntry, type JailbreakImportResult, type JailbreakMatch, type JailbreakKeyword, type JailbreakModelConfig, type JailbreakSyncSource } from '../api/client'
-  import { matchesAnyJailbreakKeyword } from '../lib/jailbreakKeywords'
-  import { buildFuzzyIndex, filterFuzzyIndexed, type FuzzyIndexEntry } from '../lib/fuzzyMatch'
+  import { api, type APIKey, type JailbreakDoc, type JailbreakImportEntry, type JailbreakImportResult, type JailbreakKeyword, type JailbreakModelConfig } from '../api/client'
   import { marked } from 'marked'
-  import { syncLabel, syncPassSummary, syncRelTime, syncSummaryText } from '../lib/presetSync'
   import KeywordRules from './KeywordRules.svelte'
   import Pagination from './Pagination.svelte'
   import Button from '../lib/ui/Button.svelte'
@@ -15,80 +12,22 @@
   import JailbreakPlayground from './jailbreak/JailbreakPlayground.svelte'
 import JailbreakKeyScope from './jailbreak/JailbreakKeyScope.svelte'
 import JailbreakTester from './jailbreak/JailbreakTester.svelte'
-  // Auto-sync state: the sources the library follows, plus the status line the
-  // "Sync now" button reports after one pass.
-  let syncSources = $state<JailbreakSyncSource[]>([])
-  let syncSaving = $state(false)
-  let syncRunning = $state(false)
-  let syncStatus = $state('')
-  let syncStatusIsError = $state(false)
-  let newSyncTarget = $state('')
-  let newSyncRef = $state('')
+  import JailbreakBindModal from './jailbreak/JailbreakBindModal.svelte'
+  import JailbreakTestMatch from './jailbreak/JailbreakTestMatch.svelte'
+  import JailbreakAutoSync from './jailbreak/JailbreakAutoSync.svelte'
+  import JailbreakPresets from './jailbreak/JailbreakPresets.svelte'
+  type BindRequestKind = 'single' | 'many' | 'edit'
+  let bindRequest = $state<{ kind: BindRequestKind; id?: string; cfg?: JailbreakModelConfig; n: number }>({
+    kind: 'single',
+    n: 0,
+  })
 
-  async function loadSyncSources() {
-    try {
-      const { sources } = await api.listJailbreakSyncSources()
-      syncSources = Array.isArray(sources) ? sources : []
-    } catch (e) {
-      // Surfaced on the card rather than swallowed: a failed read otherwise
-      // renders as "no sources", which is indistinguishable from enabled-but-empty.
-      syncSources = []
-      syncStatus = e instanceof Error ? e.message : String(e)
-      syncStatusIsError = true
-    }
+  function openBindModal(tab: 'single' | 'many' = 'single') {
+    bindRequest = { kind: tab === 'many' ? 'many' : 'single', n: bindRequest.n + 1 }
   }
 
-  function saveSyncSources(next: JailbreakSyncSource[]) {
-    const previous = syncSources
-    syncSources = next
-    syncSaving = true
-    api
-      .saveJailbreakSyncSources(next)
-      .then(({ sources }) => {
-        syncSources = Array.isArray(sources) ? sources : next
-      })
-      .catch((e) => {
-        syncSources = previous
-        syncStatus = e instanceof Error ? e.message : String(e)
-        syncStatusIsError = true
-      })
-      .finally(() => {
-        syncSaving = false
-      })
-  }
-
-  function toggleSyncSource(src: JailbreakSyncSource) {
-    saveSyncSources(syncSources.map((s) => (s.id === src.id ? { ...s, enabled: !s.enabled } : s)))
-  }
-
-  function removeSyncSource(id: string) {
-    saveSyncSources(syncSources.filter((s) => s.id !== id))
-  }
-
-  function addSyncSource() {
-    const target = newSyncTarget.trim()
-    if (!target) return
-    const id = `sync-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
-    saveSyncSources([...syncSources, { id, target, ref: newSyncRef.trim() || undefined, enabled: true }])
-    newSyncTarget = ''
-    newSyncRef = ''
-  }
-
-  async function runSyncNow() {
-    syncRunning = true
-    syncStatus = ''
-    syncStatusIsError = false
-    try {
-      const { outcomes } = await api.runJailbreakSync()
-      const summary = syncPassSummary(outcomes.map((o) => o.result))
-      syncStatus = summary ? `Sync complete: ${summary}` : 'Sync complete: nothing changed'
-      await loadSyncSources()
-    } catch (e) {
-      syncStatus = e instanceof Error ? e.message : String(e)
-      syncStatusIsError = true
-    } finally {
-      syncRunning = false
-    }
+  function openBindingEdit(id: string, cfg: JailbreakModelConfig) {
+    bindRequest = { kind: 'edit', id, cfg, n: bindRequest.n + 1 }
   }
 
   // Preset library.
@@ -135,9 +74,6 @@ import JailbreakTester from './jailbreak/JailbreakTester.svelte'
   // race on first paint.
   let apiKeys = $state<APIKey[]>([])
   let bindModelId = $state('')
-  let bindPresetId = $state('')
-  let bindError = $state('')
-  let confirmDeleteId = $state<string | null>(null)
 
   // Keyword / exclude rules: on the default document, per preset, and the one
   // global deny list that overrides everything.
@@ -158,48 +94,10 @@ import JailbreakTester from './jailbreak/JailbreakTester.svelte'
   let pickedFiles = $state<File[]>([])
   let uploading = $state(false)
   let dragging = $state(false)
-  // #3 Test-match: type a model id, see which preset wins and why.
-  let testMatchId = $state('')
   // The test-match panel is a modal, not a card of its own: it is used
   // occasionally, and a full card cost as much vertical space as the 53-row
   // preset table above it.
   let testMatchOpen = $state(false)
-  let testMatchLoading = $state(false)
-  let testMatchResult = $state<JailbreakMatch | null>(null)
-  let testMatchError = $state('')
-  // #2 Payload preview: the exact outbound body one request would carry.
-  let previewOpen = $state(false)
-  let previewLoading = $state(false)
-  let previewError = $state('')
-  let previewData = $state<{
-    injected: boolean
-    reason: string
-    presetId?: string
-    presetName?: string
-    prompt?: string
-    messages: { role: string; content: string }[]
-  } | null>(null)
-  // Add binding: one modal with two tabs — a single id typed by hand, or
-  // many ids picked from the live catalog. The card no longer carries either
-  // form inline, so the list below keeps its full height.
-  let bindModalOpen = $state(false)
-  let bindModalTab = $state<'single' | 'many'>('single')
-  // #6 Bulk arm: pick several ids from the live catalog, bind them at once.
-  let bulkArmSearch = $state('')
-  let bulkArmModels = $state<string[]>([])
-  // The catalog's comparison index, built once when the list loads. A
-  // keystroke filters through this instead of re-lowercasing and re-stripping
-  // every id on each pass (see buildFuzzyIndex), which is what keeps typing
-  // responsive over a catalog of ~2,000 ids on the 1-vCPU box the gateway runs
-  // on.
-  let bulkArmIndex = $state<FuzzyIndexEntry[]>([])
-  let bulkArmModelsLoading = $state(false)
-  let bulkArmPicked = $state<Set<string>>(new Set())
-  let bulkArmPresetId = $state('')
-  let bulkArmPresetSearch = $state('')
-  let bulkArmPresetDropdownOpen = $state(false)
-  let bulkArmSaving = $state(false)
-  let bulkArmStatus = $state('')
   // Import log rendered as one line per file, so a 34-file import reads like a
   // terminal transcript rather than a nested list.
   // The URLs the operator pasted, one per line. Blank lines are dropped, so a
@@ -249,13 +147,6 @@ import JailbreakTester from './jailbreak/JailbreakTester.svelte'
   // #5 Per-preset usage counters, filled by the usage endpoint.
   let presetUsage = $state<Record<string, number>>({})
   // #1 Drag-reorder: the id being dragged, and the id it hovers over.
-  // Pagination + batch selection for the preset list.
-  let presetPage = $state(1)
-  let presetPageSize = $state(10)
-  let presetSearch = $state('')
-  let selectedPresetIds = $state<Set<string>>(new Set())
-  let batchBusy = $state(false)
-  let batchStatus = $state('')
   // Batch selection for the model-binding list.
   let selectedBindingIds = $state<Set<string>>(new Set())
   let bindingBatchBusy = $state(false)
@@ -294,10 +185,6 @@ import JailbreakTester from './jailbreak/JailbreakTester.svelte'
         const usageRes = await api.getJailbreakUsage()
         presetUsage = usageRes?.usage || {}
       } catch {}
-      // The auto-sync sources read on their own, not only after a pass: an empty
-      // card that filled in on the first "Sync now" read as a feature that had
-      // no sources, and the source that ships enabled by default stayed hidden.
-      await loadSyncSources()
     } catch (e) {
       importStatus = 'Load failed: ' + errorMessage(e)
     } finally {
@@ -396,57 +283,6 @@ import JailbreakTester from './jailbreak/JailbreakTester.svelte'
     }
   }
 
-  // #3 Test-match: ask the gateway which preset wins for a typed id.
-  async function runTestMatch() {
-    const id = testMatchId.trim()
-    if (!id) {
-      testMatchError = 'Enter a model, provider, or combo id.'
-      return
-    }
-    testMatchLoading = true
-    testMatchError = ''
-    testMatchResult = null
-    try {
-      testMatchResult = await api.explainJailbreak(id)
-    } catch (e) {
-      testMatchError = errorMessage(e)
-    } finally {
-      testMatchLoading = false
-    }
-  }
-  // #2 Payload preview: build the exact outbound body for the tested id.
-  async function togglePreview() {
-    if (previewOpen) {
-      previewOpen = false
-      return
-    }
-    previewOpen = true
-    if (!testMatchId.trim()) return
-    previewLoading = true
-    previewError = ''
-    previewData = null
-    try {
-      previewData = await api.previewJailbreak(testMatchId.trim(), [
-        { role: 'user', content: 'Example user message.' },
-      ])
-    } catch (e) {
-      previewError = errorMessage(e)
-    } finally {
-      previewLoading = false
-    }
-  }
-  // Opens the add-binding modal on the requested tab. The guard matters: this
-  // was once wired straight to onclick, which hands the MouseEvent in as the
-  // tab, leaving both tabs unselected and the panel defaulting to Bulk.
-  function openBindModal(tab: 'single' | 'many' = 'single') {
-    bindModalTab = tab === 'many' ? 'many' : 'single'
-    bindModalOpen = true
-    bindError = ''
-    bindingEditId = ''
-    // Reopening shows the current selection, not a stale search string.
-    bindPresetSearch = ''
-    bindPresetDropdownOpen = false
-  }
   // The live model catalog, loaded once and shared by two consumers: the
   // bulk-arm picker's list and index, and the page-level datalist the
   // free-text model-id inputs (single-bind modal, per-key editor, resolver
@@ -471,180 +307,6 @@ import JailbreakTester from './jailbreak/JailbreakTester.svelte'
         throw e
       })
     return modelCatalogPromise
-  }
-  // #6 Bulk arm: load the live model catalog once, then bind the picked ids.
-  // It no longer opens a modal of its own — the 'many' tab of the shared
-  // add-binding modal renders it, and switching to that tab is what triggers
-  // the load: the operator can reach Bulk from Single without reopening the
-  // modal, so opening it is not a reliable trigger.
-  async function openBulkArm() {
-    bulkArmStatus = ''
-    bulkArmPicked = new Set()
-    if (bulkArmModels.length > 0 || bulkArmModelsLoading) return
-    bulkArmModelsLoading = true
-    try {
-      bulkArmModels = await loadModelCatalog()
-      bulkArmIndex = buildFuzzyIndex(bulkArmModels)
-    } catch (e) {
-      bulkArmStatus = 'Failed to load models: ' + errorMessage(e)
-    } finally {
-      bulkArmModelsLoading = false
-    }
-  }
-  // The Bulk tab is reachable by clicking it from Single, so the load is tied
-  // to the tab being visible rather than to the modal opening.
-  $effect(() => {
-    if (bindModalOpen && bindModalTab === 'many') void openBulkArm()
-  })
-  // Close the single-bind preset combobox on a click anywhere outside it —
-  // modal padding, the title bar, the tab strip, the page behind the overlay.
-  // A document listener rather than a wrapper onclick, because the wrapper
-  // only sees clicks that bubble through the panel, and a click on the modal's
-  // own padding or title never does. A blur handler is not an option: blur
-  // fires before the option's click and would cancel the pick.
-  $effect(() => {
-    if (!bindPresetDropdownOpen) return
-    const onDocClick = (e: MouseEvent) => {
-      const target = e.target as HTMLElement | null
-      if (target?.closest('[data-preset-combobox]')) return
-      bindPresetDropdownOpen = false
-    }
-    // capture: the overlay's own click-to-close handler runs on the same
-    // event, and in the bubble phase it may already have unmounted this
-    // component before the listener is removed.
-    document.addEventListener('click', onDocClick, true)
-    return () => document.removeEventListener('click', onDocClick, true)
-  })
-  // Single-bind preset combobox: a keyword search over name and id, so a
-  // 50-preset library stays navigable without scrolling a <select>.
-  let bindPresetSearch = $state('')
-  let bindPresetDropdownOpen = $state(false)
-  // Editing one existing binding reuses the Add modal's Single tab: the id
-  // field is disabled and the on/off checkbox appears, which is the whole
-  // difference. A second modal for the same two controls was the alternative,
-  // and it duplicated the combobox, the outside-click handler, and the footer.
-  let bindingEditId = $state('')
-  let bindingEditEnabled = $state(true)
-  function openBindingEdit(id: string, cfg: JailbreakModelConfig) {
-    bindingEditId = id
-    bindingEditEnabled = cfg.enabled
-    bindModelId = id
-    bindPresetId = cfg.presetId || ''
-    bindPresetSearch = ''
-    bindPresetDropdownOpen = false
-    bindError = ''
-    bindModalTab = 'single'
-    bindModalOpen = true
-  }
-  let bindPresetOptions = $derived.by(() => {
-    const q = bindPresetSearch.trim().toLowerCase()
-    if (!q) return presets.slice(0, 50)
-    return presets
-      .filter((p) => (p.name || '').toLowerCase().includes(q) || (p.id || '').toLowerCase().includes(q))
-      .slice(0, 50)
-  })
-  // The label of whatever is currently bound, so reopening the modal shows the
-  // selection instead of an empty field.
-  let bindPresetLabel = $derived.by(() => {
-    if (!bindPresetId) return 'Default document'
-    const p = presets.find((x) => x.id === bindPresetId)
-    return p ? p.name || p.id || bindPresetId : bindPresetId
-  })
-  function toggleBulkArmPick(id: string) {
-    const next = new Set(bulkArmPicked)
-    if (next.has(id)) next.delete(id)
-    else next.add(id)
-    bulkArmPicked = next
-  }
-  // Bulk-arm filter: plain substring by default, or an RE2 pattern when the
-  // query starts with "/" — the same convention the keyword rules use, so an
-  // operator who already writes `^deepseek` there does not relearn it here.
-  // A pattern that fails to compile falls back to substring with a note, so a
-  // half-typed regex never leaves the list empty and silent.
-  let bulkArmPresetOptions = $derived.by(() => {
-    const q = bulkArmPresetSearch.trim().toLowerCase()
-    if (!q) return presets.slice(0, 50)
-    return presets
-      .filter((p) => (p.name || '').toLowerCase().includes(q) || (p.id || '').toLowerCase().includes(q))
-      .slice(0, 50)
-  })
-  // The message shown under the search box. Derived rather than assigned, so
-  // nothing writes to state while a value is being computed.
-  let bulkArmRegexError = $derived.by(() => {
-    const q = bulkArmSearch.trim()
-    if (!q.startsWith('/') || bulkArmRegexValid) return ''
-    try {
-      new RegExp(q.slice(1), 'i')
-      return ''
-    } catch (e) {
-      return `Regex invalid: ${e instanceof Error ? e.message : String(e)}`
-    }
-  })
-  // The regex validity check runs as its own derived, and the filter reads it.
-  // Writing bulkArmRegexError from inside bulkArmFiltered used to be the shape
-  // here, and it silently broke the filter: a $derived.by that writes to
-  // another $state is not re-tracked, so the list never recomputed — the input
-  // accepted text, the count stayed at 200, and nothing filtered.
-  let bulkArmRegexValid = $derived.by(() => {
-    const q = bulkArmSearch.trim()
-    if (!q.startsWith('/')) return true
-    try {
-      new RegExp(q.slice(1), 'i')
-      return true
-    } catch {
-      return false
-    }
-  })
-  let bulkArmFiltered = $derived.by(() => {
-    const q = bulkArmSearch.trim()
-    if (!q) return bulkArmModels.slice(0, 200)
-    if (q.startsWith('/')) {
-      if (!bulkArmRegexValid) return []
-      const re = new RegExp(q.slice(1), 'i')
-      return bulkArmModels.filter((m) => re.test(m)).slice(0, 200)
-    }
-    // Fuzzy for plain text only: an explicit regex stays authoritative, while a
-    // typed id tolerates a stray space or a one or two character slip instead of
-    // answering "no matches" and making the operator re-type. The index carries
-    // each id's comparison forms, so a keystroke costs one pass over the index
-    // rather than a lowercase and separator strip per id.
-    return filterFuzzyIndexed(q, bulkArmIndex, 200)
-  })
-  // Select every id the current filter matches — the regex/substring query is
-  // the selector, so "arm everything matching /^deepseek/" is one click.
-  function selectAllBulkArmFiltered() {
-    const next = new Set(bulkArmPicked)
-    for (const id of bulkArmFiltered) next.add(id)
-    bulkArmPicked = next
-  }
-  async function saveBulkArm() {
-    const ids = Array.from(bulkArmPicked)
-    if (ids.length === 0) {
-      bulkArmStatus = 'Pick at least one model id.'
-      return
-    }
-    bulkArmSaving = true
-    bulkArmStatus = ''
-    let ok = 0
-    const failures: string[] = []
-    for (const id of ids) {
-      try {
-        await api.setJailbreakModel(id, bulkArmPresetId || 'default', true)
-        ok++
-      } catch (e) {
-        failures.push(id)
-      }
-    }
-    bulkArmStatus =
-      failures.length === 0
-        ? `Armed ${ok} model(s).`
-        : `Armed ${ok}, failed ${failures.length}: ${failures.slice(0, 3).join(', ')}`
-    bulkArmSaving = false
-    if (ok > 0) {
-      bulkArmPicked = new Set()
-      await load()
-      bindModalOpen = false
-    }
   }
   // The distinct provider prefixes the armed bindings actually use, so the
   // filter offers only prefixes that would match something.
@@ -791,127 +453,6 @@ import JailbreakTester from './jailbreak/JailbreakTester.svelte'
     bindingBatchBusy = false
     await load()
   }
-  // Pagination + batch selection over the preset list.
-  let filteredPresets = $derived.by(() => {
-    const q = presetSearch.trim().toLowerCase()
-    if (!q) return sortedPresets
-    return sortedPresets.filter(
-      (p) =>
-        (p.name || '').toLowerCase().includes(q) ||
-        (p.id || '').toLowerCase().includes(q) ||
-        (p.kind || '').toLowerCase().includes(q),
-    )
-  })
-  let presetPageCount = $derived(Math.max(1, Math.ceil(filteredPresets.length / presetPageSize)))
-  let pagedPresets = $derived.by(() => {
-    const start = (presetPage - 1) * presetPageSize
-    return filteredPresets.slice(start, start + presetPageSize)
-  })
-  // Keep the page in range when the list shrinks (a batch delete, or a filter
-  // that matches fewer rows than the current page holds).
-  $effect(() => {
-    if (presetPage > presetPageCount) presetPage = presetPageCount
-  })
-  function togglePresetSelect(id: string) {
-    const next = new Set(selectedPresetIds)
-    if (next.has(id)) next.delete(id)
-    else next.add(id)
-    selectedPresetIds = next
-  }
-  function toggleSelectAllOnPage() {
-    const ids = pagedPresets.map((p) => p.id ?? p.name ?? '').filter(Boolean)
-    const allSelected = ids.every((id) => selectedPresetIds.has(id))
-    const next = new Set(selectedPresetIds)
-    if (allSelected) ids.forEach((id) => next.delete(id))
-    else ids.forEach((id) => next.add(id))
-    selectedPresetIds = next
-  }
-  // Select all reaches every preset the current filter matches, not just the
-  // visible page — the two controls sit side by side so the difference is
-  // obvious: "in page" is scoped, "all" is the whole filtered set.
-  function toggleSelectAllFiltered() {
-    const ids = filteredPresets.map((p) => p.id ?? p.name ?? '').filter(Boolean)
-    const allSelected = ids.length > 0 && ids.every((id) => selectedPresetIds.has(id))
-    const next = new Set(selectedPresetIds)
-    if (allSelected) ids.forEach((id) => next.delete(id))
-    else ids.forEach((id) => next.add(id))
-    selectedPresetIds = next
-  }
-  function clearPresetSelection() {
-    selectedPresetIds = new Set()
-  }
-  // Batch menu: delete, or arm every model each selected preset's keywords
-  // already cover. Both report per-item failures rather than stopping at the
-  // first one, so a partial batch still tells the operator what happened.
-  async function batchDeletePresets() {
-    const ids = Array.from(selectedPresetIds)
-    if (ids.length === 0) return
-    batchBusy = true
-    batchStatus = ''
-    let ok = 0
-    const failures: string[] = []
-    for (const id of ids) {
-      try {
-        await api.deleteJailbreakPreset(id)
-        ok++
-      } catch (e) {
-        failures.push(id)
-      }
-    }
-    batchStatus =
-      failures.length === 0
-        ? `Deleted ${ok} preset(s).`
-        : `Deleted ${ok}, failed ${failures.length}: ${failures.slice(0, 3).join(', ')}`
-    selectedPresetIds = new Set()
-    batchBusy = false
-    await load()
-  }
-  async function batchExportPresets() {
-    const ids = Array.from(selectedPresetIds)
-    if (ids.length === 0) return
-    const chosen = presets.filter((p) => ids.includes(p.id ?? p.name ?? ''))
-    const blob = new Blob([JSON.stringify(chosen, null, 2)], { type: 'application/json' })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = `jailbreak-presets-${chosen.length}.json`
-    a.click()
-    URL.revokeObjectURL(url)
-    batchStatus = `Exported ${chosen.length} preset(s).`
-  }
-  // Sorting for the preset list. The default is name A→Z; the other modes are
-  // what an operator reaches for in a long library — newest first to find what
-  // was just added, recently updated to find what was just edited, most-used to
-  // see what actually earns its keep, and kind to group the instruction files.
-  let presetSort = $state<'name-asc' | 'name-desc' | 'newest' | 'updated' | 'usage' | 'kind'>('name-asc')
-  let sortedPresets = $derived.by(() => {
-    const list = [...presets]
-    const byName = (a: JailbreakDoc, b: JailbreakDoc) =>
-      (a.name || a.id || '').localeCompare(b.name || b.id || '')
-    if (presetSort === 'name-desc') return list.sort((a, b) => byName(b, a))
-    if (presetSort === 'newest') {
-      return list.sort((a, b) => Date.parse(b.createdAt || '0') - Date.parse(a.createdAt || '0') || byName(a, b))
-    }
-    if (presetSort === 'updated') {
-      return list.sort((a, b) => Date.parse(b.updatedAt || '0') - Date.parse(a.updatedAt || '0') || byName(a, b))
-    }
-    if (presetSort === 'usage') {
-      return list.sort((a, b) => (presetUsage[b.id ?? ''] ?? 0) - (presetUsage[a.id ?? ''] ?? 0) || byName(a, b))
-    }
-    if (presetSort === 'kind') {
-      return list.sort((a, b) => (a.kind || 'zzz').localeCompare(b.kind || 'zzz') || byName(a, b))
-    }
-    return list.sort(byName)
-  })
-  // #4 Duplicate a preset with its rules.
-  async function duplicatePreset(id: string) {
-    try {
-      await api.duplicateJailbreakPreset(id)
-      await load()
-    } catch (e) {
-      importStatus = 'Duplicate failed: ' + errorMessage(e)
-    }
-  }
   function presetEnabled(preset: JailbreakDoc): boolean {
     return preset.enabled ?? !preset.syncOrigin
   }
@@ -998,43 +539,7 @@ import JailbreakTester from './jailbreak/JailbreakTester.svelte'
     }
   }
 
-  async function removePreset(id: string) {
-    if (confirmDeleteId !== id) {
-      confirmDeleteId = id
-      return
-    }
-    confirmDeleteId = null
-    try {
-      await api.deleteJailbreakPreset(id)
-      await load()
-    } catch (e) {
-      importStatus = 'Delete failed: ' + errorMessage(e)
-    }
-  }
 
-  async function bindModel() {
-    const id = bindModelId.trim()
-    if (!id) {
-      bindError = 'Enter a model, provider, or combo id.'
-      return
-    }
-    bindError = ''
-    // Editing keeps the id and honours the on/off checkbox; creating a new
-    // binding always switches it on.
-    const enabled = bindingEditId ? bindingEditEnabled : true
-    try {
-      await api.setJailbreakModel(id, bindPresetId, enabled)
-      bindModelId = ''
-      bindPresetId = ''
-      bindingEditId = ''
-      await load()
-      // The list below is the proof the binding landed, so the modal closes on
-      // success and stays open on failure with the reason in view.
-      bindModalOpen = false
-    } catch (e) {
-      bindError = errorMessage(e)
-    }
-  }
 
   async function toggleModel(id: string, cfg: JailbreakModelConfig) {
     try {
@@ -1062,17 +567,6 @@ import JailbreakTester from './jailbreak/JailbreakTester.svelte'
 
   let boundEntries = $derived(Object.entries(models))
 
-  // A typed binding id that a preset keyword already covers needs no binding.
-  let bindHint = $derived.by(() => {
-    const id = bindModelId.trim()
-    if (!id) return ''
-    for (const preset of presets) {
-      if (preset.keywords && matchesAnyJailbreakKeyword(id, preset.keywords)) {
-        return `Keyword in "${preset.name || preset.id}" already covers this id — binding is optional.`
-      }
-    }
-    return ''
-  })
 
 </script>
 
@@ -1214,191 +708,15 @@ import JailbreakTester from './jailbreak/JailbreakTester.svelte'
   </Card>
 
 
-  <!-- Presets: the primary workspace. It gets the heaviest card on the page —
-       full padding, no muted background, and the list itself is flush to the
-       card edges so a 53-row table reads as one surface rather than rows
-       floating inside a box. -->
-  <Card padding="md" class="overflow-hidden">
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      <h2 class="text-sm font-bold text-text-main">
-        Presets <span class="text-text-subtle font-normal">({filteredPresets.length})</span>
-      </h2>
-      <div class="flex flex-wrap items-center gap-2">
-        <Button variant="outline" size="sm" onclick={() => (testMatchOpen = true)} icon="troubleshoot">
-          Test match
-        </Button>
-        <Button variant="primary" size="sm" onclick={openCreate} icon="note_add">
-          New preset
-        </Button>
-      </div>
-    </div>
-    {#if batchStatus}<p class="text-xs text-text-muted pt-2">{batchStatus}</p>{/if}
-    {#if presets.length === 0}
-      <p class="text-xs text-text-subtle">No presets yet.</p>
-    {:else}
-      <!-- The filter row lives outside the match/no-match branch: when a query
-           matches nothing, the field has to stay on screen or the operator
-           cannot clear what they typed. -->
-      <div class="flex flex-wrap items-center gap-2 pt-4">
-        <input
-          type="text"
-          bind:value={presetSearch}
-          placeholder="Filter presets…"
-          aria-label="Filter presets"
-          class="min-w-[240px] flex-1 px-3 py-1.5 rounded-[10px] bg-surface-2 border border-border-subtle text-text-main text-xs placeholder:text-text-subtle"
-        />
-        <select
-          bind:value={presetSort}
-          aria-label="Sort presets"
-          class="px-2 py-1.5 rounded-[10px] bg-surface-2 border border-border-subtle text-text-main text-xs outline-none"
-        >
-          <option value="name-asc">Name A→Z</option>
-          <option value="name-desc">Name Z→A</option>
-          <option value="newest">Newest first</option>
-          <option value="updated">Recently updated</option>
-          <option value="usage">Most used</option>
-          <option value="kind">By kind</option>
-        </select>
-        <select
-          bind:value={presetPageSize}
-          aria-label="Rows per page"
-          class="px-2 py-1.5 rounded-[10px] bg-surface-2 border border-border-subtle text-text-main text-xs outline-none"
-        >
-          <option value={10}>10 / page</option>
-          <option value={20}>20 / page</option>
-          <option value={50}>50 / page</option>
-          <option value={100}>100 / page</option>
-        </select>
-      </div>
-      {#if filteredPresets.length === 0}
-        <p class="text-xs text-text-subtle pt-3 border-t border-border-subtle">
-          No preset matches "{presetSearch}".
-        </p>
-      {:else}
-      <!-- Two rows: the select-all checkboxes and the selected count stay on the
-           first line, and every action that applies to the selection moves to
-           its own line below. One line held both, so the actions pushed the
-           count sideways and wrapped unpredictably as the selection grew. -->
-      <div class="flex flex-wrap items-center gap-2 pt-3 border-t border-border-subtle">
-        <label class="flex items-center gap-2 text-xs text-text-subtle cursor-pointer select-none" title="Select the presets on this page only">
-          <input
-            type="checkbox"
-            checked={pagedPresets.length > 0 && pagedPresets.every((p) => selectedPresetIds.has(p.id ?? p.name ?? ''))}
-            onchange={toggleSelectAllOnPage}
-            class="w-4 h-4 accent-brand-500"
-          />
-          Select page
-        </label>
-        <label class="flex items-center gap-2 text-xs text-text-subtle cursor-pointer select-none" title="Select every preset the current filter matches, across all pages">
-          <input
-            type="checkbox"
-            checked={filteredPresets.length > 0 && filteredPresets.every((p) => selectedPresetIds.has(p.id ?? p.name ?? ''))}
-            onchange={toggleSelectAllFiltered}
-            class="w-4 h-4 accent-brand-500"
-          />
-          Select all ({filteredPresets.length})
-        </label>
-        {#if selectedPresetIds.size > 0}
-          <span class="inline-flex items-center rounded-[6px] bg-brand-500/10 border border-brand-500/30 px-1.5 py-0.5 text-[11px] font-semibold text-brand-500">{selectedPresetIds.size} selected</span>
-        {/if}
-      </div>
-      {#if selectedPresetIds.size > 0}
-        <div class="flex flex-wrap items-center gap-2 pt-2">
-          <Button variant="outline" size="sm" onclick={batchExportPresets}>
-            Export JSON
-          </Button>
-          <Button variant="danger" size="sm" onclick={batchDeletePresets} disabled={batchBusy}>
-            {batchBusy ? 'Deleting…' : 'Delete'}
-          </Button>
-          <button type="button" onclick={clearPresetSelection} class="text-xs text-text-subtle hover:underline">
-            Clear
-          </button>
-        </div>
-      {/if}
-      <!-- The list is flush to the card edges: the toolbar keeps the card's
-           padding, the rows themselves span full width, and the pagination
-           footer returns to the padded inset. That is what makes a 53-row
-           table read as one surface. -->
-      <div class="-mx-5 mt-4 border-t border-border-subtle">
-      <ul class="divide-y divide-border-subtle">
-        {#each pagedPresets as preset (preset.id ?? preset.name)}
-          {@const presetKey = preset.id ?? preset.name ?? ''}
-          <li class="flex items-center gap-3 px-5 py-2.5">
-            <input
-              type="checkbox"
-              checked={selectedPresetIds.has(presetKey)}
-              onchange={() => togglePresetSelect(presetKey)}
-              aria-label={`Select ${preset.name || presetKey}`}
-              class="w-4 h-4 accent-brand-500 shrink-0"
-            />
-            <div class="min-w-0 flex-1">
-              <div class="flex items-center gap-2 min-w-0">
-                <span class="text-sm text-text-main truncate">{preset.name || preset.id || 'Untitled'}</span>
-                {#if preset.kind}
-                  <span
-                    class="px-1.5 py-0.5 rounded-[6px] bg-surface-3 border border-border-subtle text-[10px] font-semibold uppercase text-text-main shrink-0"
-                    >{preset.kind}</span
-                  >
-                {/if}
-              </div>
-              <div class="text-[11px] text-text-subtle truncate">
-                {preset.id}{preset.geminiSafety ? ' · safety' : ''}{presetEnabled(preset) ? '' : ' · off'}{preset.source ? ' · ' + preset.source : ''}{preset.keywords?.length
-                  ? ' · ' + preset.keywords.length + ' keyword' + (preset.keywords.length > 1 ? 's' : '')
-                  : ''}{preset.excludes?.length ? ' · ' + preset.excludes.length + ' excluded' : ''}
-                {#if presetUsage[preset.id ?? ''] !== undefined}
-                  · <span class="text-text-muted">{presetUsage[preset.id ?? '']} hit{presetUsage[preset.id ?? ''] === 1 ? '' : 's'}</span>
-                {/if}
-              </div>
-            </div>
-            <div class="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onclick={() => openEdit(preset)}
-                aria-label={`Edit ${preset.name || presetKey}`}
-                title="Edit"
-                class="text-text-subtle hover:text-brand-500 leading-none"
-              >
-                <span class="material-symbols-outlined text-[16px]">edit</span>
-              </button>
-              <button
-                type="button"
-                onclick={() => duplicatePreset(preset.id ?? '')}
-                aria-label={`Duplicate ${preset.name || presetKey}`}
-                title="Duplicate"
-                class="text-text-subtle hover:text-brand-500 leading-none"
-              >
-                <span class="material-symbols-outlined text-[16px]">content_copy</span>
-              </button>
-              {#if confirmDeleteId === presetKey}
-                <button type="button" onclick={() => removePreset(presetKey)} class="text-xs text-error font-medium hover:underline">Confirm</button>
-                <button type="button" onclick={() => (confirmDeleteId = null)} class="text-xs text-text-subtle hover:underline">Cancel</button>
-              {:else}
-                <button
-                  type="button"
-                  onclick={() => removePreset(presetKey)}
-                  aria-label={`Delete ${preset.name || presetKey}`}
-                  title="Delete"
-                  class="text-text-subtle hover:text-error leading-none"
-                >
-                  <span class="material-symbols-outlined text-[16px]">delete</span>
-                </button>
-              {/if}
-            </div>
-          </li>
-        {/each}
-      </ul>
-      </div>
-
-      <Pagination
-        page={presetPage}
-        pageCount={presetPageCount}
-        total={filteredPresets.length}
-        noun="preset"
-        onPage={(p) => (presetPage = p)}
-      />
-    {/if}
-    {/if}
-  </Card>
+  <JailbreakPresets
+    {presets}
+    {presetUsage}
+    onCreate={openCreate}
+    onEdit={openEdit}
+    onRefresh={load}
+    onError={(message) => (importStatus = message)}
+    onTestMatch={() => (testMatchOpen = true)}
+  />
 
   <!-- Model bindings: the second workspace, same table treatment as presets. -->
   <Card padding="md" class="overflow-hidden">
@@ -1623,210 +941,10 @@ import JailbreakTester from './jailbreak/JailbreakTester.svelte'
     <JailbreakTester />
   </Card>
 
-  <!-- Auto-sync. The import card above answers "give me these prompts now";
-       this one follows a collection the way a subscription follows a feed,
-       re-reading it on boot and every hour after. Sources are the worker's own
-       state, so a paused source stays listed and is simply never fetched. -->
-  <Card padding="md">
-    <div class="flex items-center justify-between gap-3">
-      <div>
-        <h2 class="text-sm font-bold text-text-main">Auto-sync</h2>
-        <p class="text-xs text-text-subtle pt-1">
-          Repositories the preset library follows, re-read on boot and every hour.
-        </p>
-      </div>
-      <Button variant="outline" size="sm" icon="sync" disabled={syncSaving} onclick={runSyncNow}>
-        {syncRunning ? 'Syncing…' : 'Sync now'}
-      </Button>
-    </div>
-
-    <div class="space-y-2 pt-3">
-      {#each syncSources as src (src.id)}
-        <div class="flex flex-wrap items-center gap-3 rounded-[10px] border border-border-subtle bg-surface p-2.5">
-          <span
-            class="material-symbols-outlined text-[18px] {src.lastError
-              ? 'text-error'
-              : src.enabled
-                ? 'text-success'
-                : 'text-text-subtle'}"
-            >{src.lastError ? 'error' : src.enabled ? 'cloud_done' : 'pause_circle'}</span
-          >
-          <div class="min-w-0 flex-1 space-y-0.5">
-            <div class="text-xs font-semibold text-text-main truncate">{syncLabel(src)}</div>
-            <div class="text-[10px] text-text-subtle font-code truncate">
-              {src.target}{src.ref ? `@${src.ref}` : ''}
-            </div>
-            <div class="text-[10px] text-text-subtle">
-              {syncSummaryText(src)} <span class="text-text-subtle">· synced {syncRelTime(src.lastSyncAt)}</span>
-            </div>
-          </div>
-          <Button
-            variant="ghost"
-            size="sm"
-            icon={src.enabled ? 'pause' : 'play_arrow'}
-            disabled={syncSaving}
-            onclick={() => toggleSyncSource(src)}
-          >
-            {src.enabled ? 'Pause' : 'Resume'}
-          </Button>
-          <Button
-            variant="ghost"
-            size="sm"
-            icon="delete"
-            disabled={syncSaving}
-            onclick={() => removeSyncSource(src.id)}
-          >
-            Remove
-          </Button>
-        </div>
-      {:else}
-        <p class="text-xs text-text-subtle">
-          No sources yet. Follow a repository and it syncs on boot and every hour after.
-        </p>
-      {/each}
-    </div>
-
-    {#if syncStatus}
-      <p class="pt-2 text-xs {syncStatusIsError ? 'text-error' : 'text-success'}">{syncStatus}</p>
-    {/if}
-
-    <form
-      class="flex flex-wrap items-end gap-2 pt-3 border-t border-border-subtle"
-      onsubmit={(e) => {
-        e.preventDefault()
-        addSyncSource()
-      }}
-    >
-      <label class="flex-1 min-w-[200px] space-y-1">
-        <span class="text-xs text-text-muted">Repository or URL</span>
-        <input
-          type="text"
-          bind:value={newSyncTarget}
-          placeholder="decolua/9router or https://github.com/…/tree/main/prompts"
-          class="w-full px-3 py-2 rounded-[10px] bg-surface-2 border border-border-subtle text-text-main text-sm font-code outline-none focus:border-brand-500"
-        />
-      </label>
-      <label class="w-32 space-y-1">
-        <span class="text-xs text-text-muted">Ref (optional)</span>
-        <input
-          type="text"
-          bind:value={newSyncRef}
-          placeholder="main"
-          class="w-full px-3 py-2 rounded-[10px] bg-surface-2 border border-border-subtle text-text-main text-sm font-code outline-none focus:border-brand-500"
-        />
-      </label>
-      <Button type="submit" size="sm" icon="add" disabled={syncSaving || !newSyncTarget.trim()}>
-        Follow
-      </Button>
-    </form>
-  </Card>
+  <JailbreakAutoSync />
 </div>
 
-{#if testMatchOpen}
-  <Modal
-    isOpen={testMatchOpen}
-    onClose={() => (testMatchOpen = false)}
-    title="Test match"
-    size="md"
-    icon="troubleshoot"
-  >
-
-    <!-- One rhythm for the whole panel: the input row, the verdict card, and
-         the payload preview are siblings, so they are spaced as siblings
-         rather than left touching. -->
-    <div class="space-y-4">
-      <div class="flex flex-wrap items-center gap-3">
-        <input
-          type="text"
-          bind:value={testMatchId}
-          placeholder="providerx/deepseek-4-pro, or a combo name"
-          aria-label="Model id to test"
-          onkeydown={(e) => e.key === 'Enter' && runTestMatch()}
-          class="flex-1 min-w-[280px] px-3 py-2 rounded-[10px] bg-surface-2 border border-border-subtle text-sm text-text-main font-code placeholder:text-text-subtle"
-        />
-        <Button variant="primary" size="md" onclick={runTestMatch} disabled={testMatchLoading}>
-          {testMatchLoading ? 'Checking…' : 'Check'}
-        </Button>
-      </div>
-      {#if testMatchError}<p class="text-xs text-error">{testMatchError}</p>{/if}
-      {#if testMatchResult}
-        <div
-          class="p-3 rounded-[10px] border space-y-1.5 {testMatchResult.injected
-            ? 'border-success/40 bg-success/5'
-            : 'border-border bg-surface-2'}"
-        >
-        <div class="flex items-center gap-2">
-          <span
-            class="material-symbols-outlined text-[16px] {testMatchResult.injected ? 'text-success' : 'text-text-subtle'}"
-          >
-            {testMatchResult.injected ? 'check_circle' : 'block'}
-          </span>
-          <span class="text-sm font-medium text-text-main">
-            {testMatchResult.injected ? 'Injected' : 'Not injected'}
-          </span>
-          <span class="text-[11px] text-text-subtle font-code">{testMatchResult.reason}</span>
-        </div>
-        {#if testMatchResult.presetName || testMatchResult.presetId}
-          <p class="text-xs text-text-muted">
-            Preset: <span class="text-text-main">{testMatchResult.presetName || testMatchResult.presetId}</span>
-          </p>
-        {/if}
-        {#if testMatchResult.keyword}
-          <p class="text-xs text-text-muted">
-            Keyword: <span class="text-text-main font-code">{testMatchResult.keyword}</span>
-          </p>
-        {/if}
-        {#if testMatchResult.matchedId}
-          <p class="text-xs text-text-muted">
-            Matched id: <span class="text-text-main font-code">{testMatchResult.matchedId}</span>
-          </p>
-        {/if}
-        {#if testMatchResult.detail}
-          <p class="text-[11px] text-text-subtle">{testMatchResult.detail}</p>
-        {/if}
-      </div>
-      {#if testMatchResult?.injected}
-        <div class="space-y-2">
-          <div class="flex items-center justify-between gap-2">
-            <span class="text-xs text-text-muted">Outbound payload preview</span>
-            <button
-              type="button"
-              onclick={togglePreview}
-              class="text-[11px] text-text-muted hover:text-brand-500 hover:underline"
-            >
-              {previewOpen ? 'Hide' : 'Show payload'}
-            </button>
-          </div>
-          {#if previewOpen}
-            {#if previewLoading}
-              <p class="text-xs text-text-muted">Building preview…</p>
-            {:else if previewError}
-              <p class="text-xs text-error">{previewError}</p>
-            {:else if previewData}
-              <div class="space-y-2">
-                {#if previewData.prompt}
-                  <div class="p-3 rounded-[10px] bg-surface-2 border border-border-subtle">
-                    <div class="text-[10px] font-semibold uppercase text-text-subtle mb-1">
-                      Injected system prompt {previewData.presetName ? `· ${previewData.presetName}` : ''}
-                    </div>
-                    <pre class="text-xs text-text-main font-code whitespace-pre-wrap break-all max-h-40 overflow-y-auto">{previewData.prompt}</pre>
-                  </div>
-                {/if}
-                <div class="p-3 rounded-[10px] bg-surface-2 border border-border-subtle">
-                  <div class="text-[10px] font-semibold uppercase text-text-subtle mb-1">
-                    Final messages array
-                  </div>
-                  <pre class="text-xs text-text-main font-code whitespace-pre-wrap break-all max-h-60 overflow-y-auto">{JSON.stringify(previewData.messages, null, 2)}</pre>
-                </div>
-              </div>
-            {/if}
-          {/if}
-        </div>
-      {/if}
-    {/if}
-    </div>
-  </Modal>
-{/if}
+<JailbreakTestMatch bind:testMatchOpen />
 
 {#if presetModalOpen}
   <Modal
@@ -2134,282 +1252,11 @@ import JailbreakTester from './jailbreak/JailbreakTester.svelte'
   </Modal>
 {/if}
 
-{#if bindModalOpen}
-  <Modal
-    isOpen={bindModalOpen}
-    onClose={() => (bindModalOpen = false)}
-    title={bindingEditId ? 'Edit model binding' : 'Add model bindings'}
-    size="xl"
-    icon={bindingEditId ? 'edit' : 'link'}
-  >
-    {#if !bindingEditId}
-    <!-- Two tabs: type one id by hand, or pick many from the live catalog.
-         Single opens first — it is the common case. Editing an existing
-         binding always lands on Single, so the strip is hidden then.
-         The segmented treatment is the one the Proxy Pools Bulk Add dialog
-         uses, so the two "one by hand vs many at once" dialogs match. -->
-    <div class="flex gap-1 rounded-lg border border-border/50 bg-surface-2 p-1 mb-5" role="tablist" aria-label="Binding mode">
-      <button
-        type="button"
-        role="tab"
-        aria-selected={bindModalTab === 'single'}
-        onclick={() => (bindModalTab = 'single')}
-        class="flex-1 rounded-md px-3 py-1.5 text-xs font-medium transition-colors {bindModalTab === 'single'
-          ? 'bg-brand-500 text-white shadow-sm'
-          : 'text-text-muted hover:text-text-main'}"
-      >
-        Single
-      </button>
-      <button
-        type="button"
-        role="tab"
-        aria-selected={bindModalTab === 'many'}
-        onclick={() => (bindModalTab = 'many')}
-        class="flex-1 rounded-md px-3 py-1.5 text-xs font-medium transition-colors {bindModalTab === 'many'
-          ? 'bg-brand-500 text-white shadow-sm'
-          : 'text-text-muted hover:text-text-main'}"
-      >
-        Bulk
-      </button>
-    </div>
-    {/if}
-
-    {#if bindModalTab === 'single'}
-      <div class="space-y-4">
-        <p class="text-xs text-text-subtle">
-          {bindingEditId
-            ? 'The id is what the client sends, so it cannot change here. Unbind and re-add to bind a different id.'
-            : 'Type one model, provider, or combo id exactly as the client sends it, then pick the preset it resolves to.'}
-        </p>
-        <label class="block space-y-1.5">
-          <span class="text-xs text-text-muted">Model / provider / combo id</span>
-          <input
-            type="text"
-            bind:value={bindModelId}
-            list="jailbreak-model-catalog"
-            disabled={!!bindingEditId}
-            placeholder="deepseek-v4-flash"
-            class="w-full px-3 py-2 rounded-[10px] bg-surface-2 border border-border-subtle text-text-main text-sm font-code outline-none focus:border-brand-500 disabled:opacity-50"
-          />
-        </label>
-        <label class="block space-y-1.5">
-          <span class="text-xs text-text-muted">Preset</span>
-          <div class="relative" data-preset-combobox>
-            <input
-              type="text"
-              value={bindPresetDropdownOpen ? bindPresetSearch : bindPresetLabel}
-              onfocus={() => {
-                bindPresetSearch = ''
-                bindPresetDropdownOpen = true
-              }}
-              oninput={(e) => {
-                bindPresetSearch = e.currentTarget.value
-                bindPresetDropdownOpen = true
-              }}
-              placeholder="Search presets…"
-              aria-label="Search presets"
-              class="w-full px-3 py-2 rounded-[10px] bg-surface-2 border border-border-subtle text-text-main text-sm placeholder:text-text-subtle outline-none focus:border-brand-500"
-            />
-            {#if bindPresetDropdownOpen}
-              <ul
-                class="absolute z-10 mt-1 w-full max-h-48 overflow-y-auto rounded-[10px] border border-border-subtle bg-surface shadow-lg divide-y divide-border"
-              >
-                <li>
-                  <button
-                    type="button"
-                    onclick={() => {
-                      bindPresetId = ''
-                      bindPresetSearch = ''
-                      bindPresetDropdownOpen = false
-                    }}
-                    class="w-full text-left px-3 py-2 text-sm text-text-main hover:bg-surface-2 {bindPresetId === ''
-                      ? 'text-brand-500 font-medium'
-                      : ''}"
-                  >
-                    Default document
-                  </button>
-                </li>
-                {#each bindPresetOptions as preset (preset.id ?? preset.name)}
-                  <li>
-                    <button
-                      type="button"
-                      onclick={() => {
-                        bindPresetId = preset.id ?? ''
-                        bindPresetSearch = ''
-                        bindPresetDropdownOpen = false
-                      }}
-                      class="w-full text-left px-3 py-2 text-sm text-text-main hover:bg-surface-2 truncate {bindPresetId ===
-                      (preset.id ?? '')
-                        ? 'text-brand-500 font-medium'
-                        : ''}"
-                    >
-                      {preset.name || preset.id}
-                      {#if preset.kind}<span class="ml-1.5 text-[10px] text-text-subtle uppercase">{preset.kind}</span>{/if}
-                    </button>
-                  </li>
-                {/each}
-                {#if bindPresetOptions.length === 0}
-                  <li class="px-3 py-2 text-xs text-text-subtle">No preset matches.</li>
-                {/if}
-              </ul>
-            {/if}
-          </div>
-        </label>
-        {#if bindError}<p class="text-xs text-error">{bindError}</p>{/if}
-        {#if bindHint}<p class="text-xs text-text-muted">{bindHint}</p>{/if}
-        {#if bindingEditId}
-          <label class="flex items-center gap-2 cursor-pointer select-none">
-            <input type="checkbox" bind:checked={bindingEditEnabled} class="w-4 h-4 accent-brand-500" />
-            <span class="text-sm text-text-main">Inject this preset for the id above</span>
-          </label>
-        {/if}
-        <div class="flex justify-end gap-2 pt-4 border-t border-border-subtle">
-          <Button variant="secondary" size="md" onclick={() => (bindModalOpen = false)}>Cancel</Button>
-          <Button variant="primary" size="md" onclick={bindModel} disabled={bindingBatchBusy}>
-            {bindingEditId ? 'Save' : 'Bind'}
-          </Button>
-        </div>
-      </div>
-    {:else}
-      <div class="space-y-4">
-      <p class="text-xs text-text-subtle">
-        Pick model ids from the live catalog, then choose the preset below. Every picked id is bound to it.
-      </p>
-
-      <!-- Search: plain substring, or an RE2 pattern when the query starts with "/" -->
-      <div class="space-y-1.5">
-        <input
-          type="text"
-          bind:value={bulkArmSearch}
-          placeholder="Filter models…  (/^deepseek for regex)"
-          aria-label="Filter models"
-          class="w-full px-3 py-2 rounded-[10px] bg-surface-2 border border-border-subtle text-sm text-text-main font-code placeholder:text-text-subtle"
-        />
-        <p class="text-[11px] text-text-subtle">
-          Fuzzy by default: spacing and a one or two character slip still match, so
-          <span class="font-code text-text-muted">deepseek chat</span> finds
-          <span class="font-code text-text-muted">deepseek/chat-v3</span>. Start with
-          <span class="font-code text-text-muted">/</span> for an exact RE2 regex, matched
-          case-insensitively — e.g. <span class="font-code text-text-muted">/^deepseek</span> or
-          <span class="font-code text-text-muted">/(kimi|glm)-\d</span>.
-        </p>
-        {#if bulkArmRegexError}
-          <p class="text-[11px] text-error">{bulkArmRegexError}</p>
-        {/if}
-      </div>
-
-      {#if bulkArmModelsLoading}
-        <p class="text-xs text-text-muted">Loading catalog…</p>
-      {:else if bulkArmModels.length === 0}
-        <div class="space-y-2">
-          <p class="text-xs text-text-subtle">
-            {bulkArmStatus
-              ? 'The live catalog could not be loaded, so there is nothing to pick from yet.'
-              : 'No models available.'}
-          </p>
-          <Button variant="secondary" size="sm" onclick={openBulkArm}>
-            {bulkArmStatus ? 'Retry' : 'Reload catalog'}
-          </Button>
-        </div>
-      {:else}
-        <!-- Separator closes the search block, so the result count and Select
-             all read as the header of the list below rather than part of the
-             search hint. -->
-        <div class="flex items-center justify-between gap-2 pt-3 border-t border-border-subtle">
-          <span class="text-[11px] text-text-subtle">
-            {bulkArmFiltered.length} match{bulkArmFiltered.length === 1 ? '' : 'es'}
-            {#if bulkArmModels.length > 200} (first 200 shown){/if}
-          </span>
-          <button
-            type="button"
-            onclick={selectAllBulkArmFiltered}
-            disabled={bulkArmFiltered.length === 0}
-            class="text-xs text-brand-500 hover:underline disabled:opacity-40"
-          >
-            Select all matches
-          </button>
-        </div>
-        <ul class="divide-y divide-border rounded-[10px] border border-border-subtle overflow-y-auto max-h-[40vh]">
-          {#each bulkArmFiltered as id (id)}
-            <li>
-              <label class="flex items-center gap-2 px-3 py-2 cursor-pointer hover:bg-surface-2">
-                <input
-                  type="checkbox"
-                  checked={bulkArmPicked.has(id)}
-                  onchange={() => toggleBulkArmPick(id)}
-                  class="w-4 h-4 accent-brand-500"
-                />
-                <span class="text-sm text-text-main font-code truncate">{id}</span>
-              </label>
-            </li>
-          {/each}
-        </ul>
-      {/if}
-
-      <!-- Preset picker sits below the results: the operator picks the models
-           first, then decides what they become. It is a searchable combobox so
-           a 50-preset library stays navigable. -->
-      <div class="pt-4 border-t border-border-subtle space-y-2">
-        <span class="text-xs text-text-muted">Bind the picked ids to…</span>
-        <div class="relative">
-          <input
-            type="text"
-            bind:value={bulkArmPresetSearch}
-            placeholder="Search presets…"
-            aria-label="Search presets"
-            onfocus={() => (bulkArmPresetDropdownOpen = true)}
-            class="w-full px-3 py-2 rounded-[10px] bg-surface-2 border border-border-subtle text-sm text-text-main placeholder:text-text-subtle outline-none focus:border-brand-500"
-          />
-          {#if bulkArmPresetDropdownOpen}
-            <ul class="absolute z-10 mt-1 w-full max-h-48 overflow-y-auto rounded-[10px] border border-border-subtle bg-surface shadow-lg divide-y divide-border">
-              <li>
-                <button
-                  type="button"
-                  onclick={() => {
-                    bulkArmPresetId = ''
-                    bulkArmPresetSearch = 'Default document'
-                    bulkArmPresetDropdownOpen = false
-                  }}
-                  class="w-full text-left px-3 py-2 text-sm text-text-main hover:bg-surface-2"
-                >
-                  Default document
-                </button>
-              </li>
-              {#each bulkArmPresetOptions as preset (preset.id ?? preset.name)}
-                <li>
-                  <button
-                    type="button"
-                    onclick={() => {
-                      bulkArmPresetId = preset.id ?? ''
-                      bulkArmPresetSearch = preset.name || preset.id || ''
-                      bulkArmPresetDropdownOpen = false
-                    }}
-                    class="w-full text-left px-3 py-2 text-sm text-text-main hover:bg-surface-2 truncate"
-                  >
-                    {preset.name || preset.id}
-                    {#if preset.kind}<span class="ml-1.5 text-[10px] text-text-subtle uppercase">{preset.kind}</span>{/if}
-                  </button>
-                </li>
-              {/each}
-              {#if bulkArmPresetOptions.length === 0}
-                <li class="px-3 py-2 text-xs text-text-subtle">No preset matches.</li>
-              {/if}
-            </ul>
-          {/if}
-        </div>
-      </div>
-
-      {#if bulkArmStatus}<p class="text-xs text-text-muted">{bulkArmStatus}</p>{/if}
-      <div class="flex items-center justify-between gap-2 pt-4 border-t border-border-subtle">
-        <span class="text-xs text-text-subtle">{bulkArmPicked.size} picked</span>
-        <div class="flex gap-2">
-          <Button variant="secondary" size="md" onclick={() => (bindModalOpen = false)}>Cancel</Button>
-          <Button variant="primary" size="md" onclick={saveBulkArm} disabled={bulkArmSaving || bulkArmPicked.size === 0}>
-            {bulkArmSaving ? 'Binding…' : 'Bulk Bind'}
-          </Button>
-        </div>
-      </div>
-      </div>
-    {/if}
-  </Modal>
-{/if}
+<JailbreakBindModal
+  request={bindRequest}
+  {presets}
+  bind:bindModelId
+  {loadModelCatalog}
+  onSaved={load}
+  busy={bindingBatchBusy}
+/>

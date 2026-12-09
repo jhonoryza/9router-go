@@ -88,7 +88,7 @@ func TestResolveModel_ProviderSlashModel(t *testing.T) {
 	repo := db.NewRepo(database)
 	handler := NewChatHandler(repo)
 
-	info, err := handler.resolveModel("deepseek/deepseek-chat")
+	info, err := handler.resolveModel(context.Background(), "deepseek/deepseek-chat")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -107,7 +107,7 @@ func TestResolveModel_AliasResolution(t *testing.T) {
 	repo := db.NewRepo(database)
 	handler := NewChatHandler(repo)
 
-	info, err := handler.resolveModel("fast-model")
+	info, err := handler.resolveModel(context.Background(), "fast-model")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -126,7 +126,7 @@ func TestResolveModel_ComboResolution(t *testing.T) {
 	repo := db.NewRepo(database)
 	handler := NewChatHandler(repo)
 
-	info, err := handler.resolveModel("my-combo")
+	info, err := handler.resolveModel(context.Background(), "my-combo")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -147,7 +147,7 @@ func TestResolveModel_ProviderAlias(t *testing.T) {
 	handler := NewChatHandler(repo)
 
 	// "ds" is an alias for "deepseek"
-	info, err := handler.resolveModel("ds/deepseek-chat")
+	info, err := handler.resolveModel(context.Background(), "ds/deepseek-chat")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -166,7 +166,7 @@ func TestResolveModel_EmptyModel(t *testing.T) {
 	repo := db.NewRepo(database)
 	handler := NewChatHandler(repo)
 
-	_, err := handler.resolveModel("")
+	_, err := handler.resolveModel(context.Background(), "")
 	if err == nil {
 		t.Error("expected error for empty model, got nil")
 	}
@@ -678,7 +678,7 @@ func TestHandleChatCompletions_AccountFallback_401(t *testing.T) {
 	}
 
 	// Verify model lock created for failed connection, cleared for successful one
-	failLocked, err := repo.IsConnectionModelLocked("conn-fail", "deepseek-chat")
+	failLocked, err := repo.IsConnectionModelLocked(context.Background(), "conn-fail", "deepseek-chat")
 	if err != nil {
 		t.Fatalf("IsConnectionModelLocked(conn-fail) failed: %v", err)
 	}
@@ -686,7 +686,7 @@ func TestHandleChatCompletions_AccountFallback_401(t *testing.T) {
 		t.Error("expected model lock on failed connection (conn-fail)")
 	}
 
-	okLocked, err := repo.IsConnectionModelLocked("conn-ok", "deepseek-chat")
+	okLocked, err := repo.IsConnectionModelLocked(context.Background(), "conn-ok", "deepseek-chat")
 	if err != nil {
 		t.Fatalf("IsConnectionModelLocked(conn-ok) failed: %v", err)
 	}
@@ -739,7 +739,7 @@ func TestHandleChatCompletions_AccountFallback_429(t *testing.T) {
 	}
 
 	// Verify per-connection model lock was created for 429
-	locked, err := repo.IsConnectionModelLocked("conn-rl", "deepseek-chat")
+	locked, err := repo.IsConnectionModelLocked(context.Background(), "conn-rl", "deepseek-chat")
 	if err != nil {
 		t.Fatalf("IsConnectionModelLocked failed: %v", err)
 	}
@@ -1092,7 +1092,7 @@ func TestResolveModel_PrefixProvider(t *testing.T) {
 	handler := NewChatHandler(repo)
 
 	// "bn/claude-sonnet-4.5" should resolve via prefix -> providerNode -> connection
-	info, err := handler.resolveModel("bn/claude-sonnet-4.5")
+	info, err := handler.resolveModel(context.Background(), "bn/claude-sonnet-4.5")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1125,7 +1125,7 @@ func TestResolveModel_PrefixProvider_NoConnection(t *testing.T) {
 
 	// resolveModel falls through to standard "provider/model" when the prefix node has no connection.
 	// The actual failure happens at getBestConnection time (returned as 404 by the handler).
-	info, err := handler.resolveModel("bn/claude-sonnet-4.5")
+	info, err := handler.resolveModel(context.Background(), "bn/claude-sonnet-4.5")
 	if err != nil {
 		t.Fatalf("resolveModel should not error (it defers connection lookup): %v", err)
 	}
@@ -1465,7 +1465,7 @@ func TestAccountFallback_NonRetryableError(t *testing.T) {
 
 	// Blockers #3: a gateway fault (500-504) now records a transient cooldown
 	// badge and locks the model so the account is not re-dialled immediately.
-	locked, err := repo.IsConnectionModelLocked("conn-500", "deepseek-chat")
+	locked, err := repo.IsConnectionModelLocked(context.Background(), "conn-500", "deepseek-chat")
 	if err != nil {
 		t.Fatalf("IsConnectionModelLocked failed: %v", err)
 	}
@@ -1530,14 +1530,14 @@ func TestAccountFallback_AllExhaustedRetryable(t *testing.T) {
 	}
 
 	// Both connections should have per-connection locks
-	locked1, err := repo.IsConnectionModelLocked("conn-rl-1", "deepseek-chat")
+	locked1, err := repo.IsConnectionModelLocked(context.Background(), "conn-rl-1", "deepseek-chat")
 	if err != nil {
 		t.Fatalf("IsConnectionModelLocked failed: %v", err)
 	}
 	if !locked1 {
 		t.Error("expected conn-rl-1 per-connection lock after 429")
 	}
-	locked2, err := repo.IsConnectionModelLocked("conn-rl-2", "deepseek-chat")
+	locked2, err := repo.IsConnectionModelLocked(context.Background(), "conn-rl-2", "deepseek-chat")
 	if err != nil {
 		t.Fatalf("IsConnectionModelLocked failed: %v", err)
 	}

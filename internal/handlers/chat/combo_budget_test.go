@@ -1,6 +1,7 @@
 package chat
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -169,15 +170,23 @@ func TestComboBudgetPruneStillCollectsExpiredEntries(t *testing.T) {
 // window elapses, which is what makes a restart-free gateway recover on its
 // own instead of staying capped forever.
 func TestComboBudgetWindowRecycles(t *testing.T) {
-	repo := budgetComboDB(t, `"cheap":{"budgetCalls":1,"budgetWindowMs":1}`)
+	// The window is wide (an hour, the default) rather than 1 ms: a 1 ms window
+	// made the first assertion a wall-clock race — under -race on a loaded CI
+	// runner more than a millisecond easily passes between the record call and
+	// the exhausted check, the window recycles, and the test fails as
+	// "combo must be capped immediately". The recycle half of the contract is
+	// driven deterministically by backdating WindowStart, the same way
+	// TestComboBudgetPruneExpiredWindows does it.
+	repo := budgetComboDB(t, `"cheap":{"budgetCalls":1,"budgetWindowMs":3600000}`)
 	h := &ChatHandler{Repo: repo}
 	h.recordComboBudgetCall("cheap")
 	if !h.comboBudgetExhausted("cheap") {
 		t.Fatal("combo must be capped immediately after the ceiling")
 	}
-	// A 1 ms window elapses before the next call observes it.
+	// The window elapses: the same backdating the prune test uses, so the
+	// recycle is observed without waiting for (or racing) a real timeout.
 	h.comboBudgetMu.Lock()
-	h.comboBudget["cheap"].WindowStart = h.comboBudget["cheap"].WindowStart.Add(-2_000_000_000)
+	h.comboBudget["cheap"].WindowStart = h.comboBudget["cheap"].WindowStart.Add(-2 * time.Hour)
 	h.comboBudgetMu.Unlock()
 	if h.comboBudgetExhausted("cheap") {
 		t.Fatal("expired window must admit the combo again")
@@ -199,7 +208,7 @@ func TestSingleModelFromComboResolvesRegistryProvider(t *testing.T) {
 	repo := db.NewRepo(database)
 	h := NewChatHandler(repo)
 
-	got := h.singleModelFromCombo(nil, []string{"deepseek/deepseek-chat"})
+	got := h.singleModelFromCombo(context.Background(), nil, []string{"deepseek/deepseek-chat"})
 	if got == nil {
 		t.Fatal("expected a resolved single-model target")
 	}
@@ -233,7 +242,7 @@ func TestSingleModelFromComboNestedComboName(t *testing.T) {
 		t.Fatalf("insert inner combo: %v", err)
 	}
 
-	got := h.singleModelFromCombo(nil, []string{"inner-combo"})
+	got := h.singleModelFromCombo(context.Background(), nil, []string{"inner-combo"})
 	if got == nil {
 		t.Fatal("expected the nested combo to resolve")
 	}
@@ -252,7 +261,7 @@ func TestSingleModelFromComboSplitsUnknownProvider(t *testing.T) {
 	defer cleanup()
 	h := NewChatHandler(db.NewRepo(database))
 
-	got := h.singleModelFromCombo(nil, []string{"no-such-provider/no-such-model"})
+	got := h.singleModelFromCombo(context.Background(), nil, []string{"no-such-provider/no-such-model"})
 	if got == nil {
 		t.Fatal("expected a target")
 	}
@@ -273,7 +282,7 @@ func TestSingleModelFromComboFallsBackToComboInfo(t *testing.T) {
 	h := NewChatHandler(db.NewRepo(database))
 
 	info := &ModelInfo{Provider: "deepseek", Model: "deepseek-chat", ConnectionID: "conn-1", ComboModels: []string{"a", "b"}}
-	got := h.singleModelFromCombo(info, nil)
+	got := h.singleModelFromCombo(context.Background(), info, nil)
 	if got.Provider != "deepseek" || got.Model != "deepseek-chat" {
 		t.Errorf("got %s/%s, want the combo info's own target", got.Provider, got.Model)
 	}

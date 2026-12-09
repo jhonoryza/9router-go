@@ -66,7 +66,7 @@ GOAMD64 ?= v1
 export CGO_ENABLED
 export GOAMD64
 
-.PHONY: build run dev version update test test-short test-live test-integration vet vet-integration bench bench-go cross mitm-enable mitm-disable mitm-status docker docker-build clean help web-build web-dev changelog-merge
+.PHONY: build run dev version update test test-short test-live test-integration vet vet-integration bench bench-go cross mitm-enable mitm-disable mitm-status docker docker-build clean help web-build web-dev changelog-merge audit-file-size
 
 ## web-build — build frontend static assets (Svelte/Vite) into web/dist
 #
@@ -170,13 +170,14 @@ test:
 test-short:
 	go test ./...
 
-# test-race runs the same command as CI's Race detector job. -race needs cgo,
-# so it stays out of `test` and `test-short`: a toolchain without a C compiler
-# would otherwise fail there with a confusing build error rather than a clear
+# test-race runs the same command as CI's Race detector job (20m timeout to
+# match the per-package ceiling CI uses there). -race needs cgo, so it stays
+# out of `test` and `test-short`: a toolchain without a C compiler would
+# otherwise fail there with a confusing build error rather than a clear
 # "this target needs cgo". The live upstream tests are opt-in and stay skipped.
 ## test-race — run all unit tests under the race detector
 test-race:
-	go test -race -count=1 -timeout 10m ./...
+	go test -race -count=1 -timeout 20m ./...
 
 # Live upstream tests hit real providers with your own credentials from
 # ~/.9router/db/data.sqlite. They are skipped everywhere else on purpose: the
@@ -335,12 +336,14 @@ wiki-build:
 ## wiki-serve — generate and serve the site locally on :8000
 wiki-serve: wiki-build
 	cd _site && python -m http.server 8000
+## audit-file-size — report code files above THRESHOLD LOC (non-blocking review signal)
+audit-file-size:
+	@python3 scripts/audit-file-size.py --threshold $(or $(THRESHOLD),500) --exemptions .github/file-size-exemptions.txt
 
 ## clean — remove build artifacts
 clean:
 	rm -f $(BINARY_NAME) $(BINARY_NAME)-*
-	rm -rf web/dist
-	rm -rf _site
+	rm -rf web/dist _site dist/ipk dist/ipk-bin
 
 ## help — show targets
 help:
@@ -352,3 +355,4 @@ help:
 	@echo "  make run DATA_DIR=/path/to/data  # optional; default is per-platform"
 	@echo "  make run CAVEMAN=true PONYTAIL=true AUTO_UPDATE=true"
 	@echo "  make run RTK=false"
+	@echo "  make audit-file-size THRESHOLD=500  # non-blocking; >500 is review signal, not forced cut"

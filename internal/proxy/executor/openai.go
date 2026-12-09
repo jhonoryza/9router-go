@@ -14,12 +14,9 @@ import (
 	"9router/proxy/internal/guardrails"
 	"9router/proxy/internal/jsonfence"
 	"9router/proxy/internal/log"
-	"9router/proxy/internal/providers"
 	"9router/proxy/internal/proxy"
 	"9router/proxy/internal/shutdown"
 	"9router/proxy/internal/translator"
-	"encoding/json/jsontext"
-	json "encoding/json/v2"
 )
 
 // sseSniffBytes bounds the head read that decides a mislabelled stream: SSE
@@ -87,196 +84,6 @@ type replayBody struct {
 	io.Closer
 }
 
-// renameMaxTokensBody moves max_tokens onto max_completion_tokens and drops
-// the old key, keeping an explicit client-sent target value. A body without
-// max_tokens, or one that does not parse as an object, returns unchanged.
-func renameMaxTokensBody(body []byte) []byte {
-	var m map[string]jsontext.Value
-	if err := json.Unmarshal(body, &m); err != nil {
-		return body
-	}
-	raw, ok := m["max_tokens"]
-	if !ok {
-		return body
-	}
-	if _, exists := m["max_completion_tokens"]; !exists {
-		m["max_completion_tokens"] = raw
-	}
-	delete(m, "max_tokens")
-	out, err := marshalStable(m)
-	if err != nil {
-		return body
-	}
-	return out
-}
-
-// volcengineArkGLM5OutputCeiling is Volcengine Ark's output-token ceiling for
-// GLM-5 models. Ark answers HTTP 400 for a GLM-5 request that asks for more
-// than this, so a client budget above it is folded down before dispatch.
-const volcengineArkGLM5OutputCeiling = 4096
-
-// clampVolcengineArkGLM5OutputTokens folds a GLM-5 output budget above the
-// Ark ceiling down to the model's capability ceiling (capped at Ark's 4096).
-// A budget at or below the ceiling, a request that sets no budget, and every
-// non-GLM-5 model are left byte-identical. All three output-budget spellings
-// are clamped: max_tokens, max_completion_tokens and max_output_tokens.
-func clampVolcengineArkGLM5OutputTokens(provider string, body []byte) []byte {
-	var m map[string]any
-	if err := json.Unmarshal(body, &m); err != nil {
-		return body
-	}
-	model, _ := m["model"].(string)
-	if !isVolcengineArkGLM5Model(model) {
-		return body
-	}
-	// Ark's GLM-5 output ceiling, further bounded by the model's declared
-	// maxOutput from the capability registry when one is specified.
-	maxOutputCap := volcengineArkGLM5OutputCeiling
-	if maxOutput := providers.GetCapabilitiesForModel(provider, model).MaxOutput; maxOutput > 0 && maxOutput < maxOutputCap {
-		maxOutputCap = maxOutput
-	}
-	changed := false
-	for _, field := range []string{"max_tokens", "max_completion_tokens", "max_output_tokens"} {
-		v, ok := m[field]
-		if !ok {
-			continue
-		}
-		n, ok := outputBudgetOf(v)
-		if !ok || n <= int64(maxOutputCap) {
-			continue
-		}
-		m[field] = maxOutputCap
-		changed = true
-	}
-	if !changed {
-		return body
-	}
-	out, err := marshalStable(m)
-	if err != nil {
-		return body
-	}
-	return out
-}
-
-// isVolcengineArkGLM5Model reports whether a model id is a GLM-5 model whose
-// output is capped at the Ark ceiling: any model id containing 'glm-5'
-// (case-insensitive), e.g. bare glm-5*, GLM-5.1, glm-5-turbo,
-// zai-org/GLM-5.2, or a Doubao-family id carrying the glm-5 qualifier.
-func isVolcengineArkGLM5Model(model string) bool {
-	return strings.Contains(strings.ToLower(model), "glm-5")
-}
-
-// DowngradeJsonSchemaToJSONObject downgrades response_format from "json_schema"
-// to {"type":"json_object"} for providers like DeepSeek or openai-compatible nodes
-// that do not support OpenAI Structured Outputs (upstream decolua/9router PR #5304).
-func DowngradeJsonSchemaToJSONObject(body []byte) []byte {
-	var m map[string]jsontext.Value
-	if err := json.Unmarshal(body, &m); err != nil {
-		return body
-	}
-	rawRF, ok := m["response_format"]
-	if !ok || len(rawRF) == 0 {
-		return body
-	}
-	var rf struct {
-		Type string `json:"type"`
-	}
-	if err := json.Unmarshal(rawRF, &rf); err != nil {
-		return body
-	}
-	if rf.Type != "json_schema" {
-		return body
-	}
-	m["response_format"] = jsontext.Value(`{"type":"json_object"}`)
-	if out, err := json.Marshal(m); err == nil {
-		return out
-	}
-	return body
-}
-
-// normalizeGroqGPTOSSRequest patches a Groq gpt-oss request so strict JSON
-// validation survives the model's Harmony reasoning channel. Groq answers
-// 400 json_validate_failed ("Failed to validate JSON") when a structured
-// response_format rides next to a raw/unparsed reasoning stream that leaks
-// analysis-channel text into the content. Pinning reasoning_format to
-// "parsed" moves the chain-of-thought into message.reasoning and leaves the
-// JSON payload clean. A client-supplied reasoning_format is respected.
-// Non-gpt-oss Groq models and non-JSON requests are left byte-identical.
-//
-// It also clamps reasoning_effort to Groq's enum for gpt-oss
-// (low|medium|high, probed live 2026-11-07: minimal/xhigh/auto/none/max all
-// answer 400). Out-of-range levels coming from the unified thinking pass
-// (the capability table advertises minimal..xhigh for gpt-oss) are folded to
-// the nearest valid level by rank; a valid level or an absent effort is
-// left untouched. This clamp runs on every gpt-oss request, not only JSON
-// ones, because the 400 is unrelated to response_format.
-func normalizeGroqGPTOSSRequest(body []byte) []byte {
-	var m map[string]any
-	if err := json.Unmarshal(body, &m); err != nil {
-		return body
-	}
-	model, _ := m["model"].(string)
-	if !isGroqGPTOSSModel(model) {
-		return body
-	}
-	changed := false
-	if clamped, ok := clampGroqReasoningEffort(m["reasoning_effort"]); ok {
-		m["reasoning_effort"] = clamped
-		changed = true
-	}
-	if rf, ok := m["response_format"]; ok {
-		if rfMap, ok := rf.(map[string]any); ok {
-			if rfType, _ := rfMap["type"].(string); rfType == "json_object" || rfType == "json_schema" {
-				if _, exists := m["reasoning_format"]; !exists {
-					m["reasoning_format"] = "parsed"
-					changed = true
-				}
-			}
-		}
-	}
-	if !changed {
-		return body
-	}
-	if out, err := marshalStable(m); err == nil {
-		return out
-	}
-	return body
-}
-
-// clampGroqReasoningEffort folds a reasoning_effort outside Groq's
-// gpt-oss enum (low|medium|high) to the nearest valid level by rank.
-// Ranking follows the unified effort vocabulary (none < minimal < low <
-// medium < high < xhigh < max): anything at or below low becomes low,
-// anything at or above high becomes high, anything else (auto, unknown,
-// non-string) becomes medium. (clamped, true) when the wire value must
-// change; a valid level or an absent effort returns ("", false).
-func clampGroqReasoningEffort(v any) (string, bool) {
-	s, ok := v.(string)
-	if !ok {
-		if v == nil {
-			return "", false
-		}
-		return "medium", true
-	}
-	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "low", "medium", "high":
-		return "", false
-	case "", "none", "minimal", "default":
-		return "low", true
-	case "xhigh", "max", "ultra":
-		return "high", true
-	}
-	return "medium", true
-}
-
-// isGroqGPTOSSModel reports whether a Groq wire model id is a gpt-oss
-// Harmony model (openai/gpt-oss-120b, openai/gpt-oss-20b) whose reasoning
-// stream must be parsed for structured outputs to validate.
-func isGroqGPTOSSModel(model string) bool {
-	lower := strings.ToLower(strings.TrimSpace(model))
-	return strings.Contains(lower, "gpt-oss")
-}
-
 // applyToolNameAlias rewrites req.Body to alias tool names that violate the
 // upstream's function-name constraint (over 64 chars, or carrying a char
 // outside [A-Za-z0-9_-]) for the providers that enforce it, and returns the
@@ -315,11 +122,12 @@ func ForwardOpenAI(w http.ResponseWriter, req *Request) error {
 		req.Body = normalizeGroqGPTOSSRequest(req.Body)
 	}
 	if req.Provider == "volcengine-ark" {
-		// Volcengine Ark answers HTTP 400 when a GLM-5 model is asked for more
-		// than its output-token ceiling, so a client budget above it is folded
-		// down before the request leaves the upstream. The ceiling is the model's
-		// declared maxOutput from the capability registry, capped at Ark's 4096.
-		req.Body = clampVolcengineArkGLM5OutputTokens(req.Provider, req.Body)
+		// Volcengine Ark answers HTTP 400 when a GLM-5 or Kimi model is asked
+		// for more than its endpoint ceiling (4096 and 32768 respectively), so
+		// a client budget above it is folded down before the request leaves the
+		// upstream. The ceiling is further bounded by the model's declared
+		// maxOutput from the capability registry when that is lower.
+		req.Body = clampVolcengineArkOutputTokens(req.Provider, req.Body)
 	}
 	body := req.Body
 	if isMistralVibeRequest(req) {
@@ -333,6 +141,21 @@ func ForwardOpenAI(w http.ResponseWriter, req *Request) error {
 				}
 				return snapMistralVibeReasoningEffort(body, detail)
 			}
+		}
+	}
+	if req.OnUpstreamError == nil {
+		req.OnUpstreamError = func(status int, detail []byte) ([]byte, bool) {
+			return DowngradeRejectedToolChoice(body, status, detail)
+		}
+	} else {
+		// Preserve an existing provider hook while still allowing the generic
+		// forced-pin repair. The composed hook remains one replay total.
+		providerHook := req.OnUpstreamError
+		req.OnUpstreamError = func(status int, detail []byte) ([]byte, bool) {
+			if rewritten, ok := providerHook(status, detail); ok {
+				return rewritten, true
+			}
+			return DowngradeRejectedToolChoice(body, status, detail)
 		}
 	}
 	// The response body is transferred to bodyCloser below, not leaked here.
@@ -433,7 +256,7 @@ func ForwardOpenAI(w http.ResponseWriter, req *Request) error {
 	return jsonResponse(req.Ctx, w, resp.Body, req.TranslateResp, req.ResponseBuf)
 }
 
-func execSSEStream(w http.ResponseWriter, upstream io.Reader, req *Request) error {
+func execSSEStream(w http.ResponseWriter, upstream io.Reader, req *Request, patchers ...func([]byte) []byte) error {
 	startTime := req.StartTime
 	if startTime.IsZero() {
 		startTime = time.Now()
@@ -443,6 +266,7 @@ func execSSEStream(w http.ResponseWriter, upstream io.Reader, req *Request) erro
 		TTFT: req.TTFT, Buf: req.ResponseBuf, Ctx: req.Ctx, ToolNameMap: req.ToolNameMap,
 		LiftReasoningAliases: req.LiftReasoningAliases,
 		MistralVibe:          isMistralVibeRequest(req),
+		ExtraPatchers:        patchers,
 	})
 }
 
@@ -471,6 +295,9 @@ type sseStreamOpts struct {
 	// MistralVibe enables GLM content-part normalization and tool-call finish
 	// repair on the /v1/chat/completions wire.
 	MistralVibe bool
+	// ExtraPatchers are provider-scoped payload rewriters appended to the
+	// passthrough relay's patchers (e.g. CodeBuddy's empty finish_reason).
+	ExtraPatchers []func([]byte) []byte
 }
 
 // sseStream pipes SSE chunks to client with optional format translation.
@@ -574,6 +401,16 @@ func sseStream(o sseStreamOpts) error {
 			return err
 		}
 		var patchers []func([]byte) []byte
+		// DeepSeek/MiniMax flat cache-hit aliases reach OpenAI-SDK clients as
+		// the nested prompt_tokens_details.cached_tokens shape (prior art:
+		// OmniRoute cacheHitTokens.ts). Chat clients only: a native Responses
+		// relay (passthroughResponses, Translate=false) must not be
+		// re-encoded. Outbound-only: accounting parses the original read in
+		// onChunk below. Qoder frames are rebuilt upstream in
+		// qoderCanonicalUsage and never reach this relay.
+		if translator.ClientFormatFrom(ctx) == translator.ClientFormatChat {
+			patchers = append(patchers, normalizeFlatCacheHitPayload)
+		}
 		if liftAliases {
 			patchers = append(patchers, liftReasoningAliasesPayload)
 		}
@@ -584,6 +421,7 @@ func sseStream(o sseStreamOpts) error {
 		if o.MistralVibe {
 			patchers = append(patchers, (&mistralVibeStreamPatcher{}).Process)
 		}
+		patchers = append(patchers, o.ExtraPatchers...)
 		var streamUsage *translator.OpenAIUsage
 		return proxy.SSECopy(hw, upstream, flusher, func(chunk []byte) {
 			markTTFT(&Request{TTFT: ttft, StartTime: startTime}, startTime)

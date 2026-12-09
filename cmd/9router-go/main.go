@@ -151,6 +151,7 @@ func buildApp(self string) *cli.App {
 		},
 		Commands: []*cli.Command{
 			dbCommand(),
+			connectCommand(),
 			{
 				Name:  "version",
 				Usage: "Display version details and check for updates",
@@ -237,6 +238,8 @@ func buildApp(self string) *cli.App {
 				Usage:  "Show whether the background gateway is running",
 				Action: statusDetached,
 			},
+			doctorCommand(),
+			benchCommand(),
 			{
 				Name:  "logs",
 				Usage: "Print the tail of the background run log",
