@@ -47,6 +47,19 @@ func (h *ChatHandler) handleStreamResponse(ctx context.Context, w http.ResponseW
 	// reaches the client byte for byte.
 	_, replayed, peekErr := internalproxy.PeekFirstStreamEvent(ctx, upstream, 0)
 	if peekErr != nil {
+		// opt84: the peek's deadline passing with nothing from upstream is
+		// a stalled account, not a dead request. A client hangup
+		// (context.Canceled) still ends the turn and the gateway's own
+		// request deadline still answers 504 without rotating — the
+		// account was never exercised. Any other deadline means this
+		// account produced zero content and zero bytes inside the bound,
+		// so report the same retryable no-completion failure an empty
+		// stream gets and let the account/model loop fail over instead
+		// of surfacing a terminal context error. Nothing was written to
+		// the client: the peek runs before the header write.
+		if errors.Is(peekErr, context.DeadlineExceeded) && !isRequestDeadline(ctx) {
+			return internalproxy.UpstreamFailure(http.StatusBadGateway, internalproxy.NoCompletionInStream)
+		}
 		return peekErr
 	}
 	upstream = replayed
@@ -107,6 +120,11 @@ func (h *ChatHandler) handleStreamResponse(ctx context.Context, w http.ResponseW
 	// the client's context meter still moves and auto-compact can fire.
 	if est := translator.PromptEstimateFromContext(ctx); est > 0 {
 		translator.SeedStreamPromptEstimate(sessionKey, est)
+	}
+	// The pair the ledger prices the request with, so the terminal usage
+	// block stamps the same cost the usageHistory row records.
+	if seed := translator.PricingSeedFromContext(ctx); seed.Provider != "" && seed.Model != "" {
+		translator.SeedStreamPricing(sessionKey, seed.Provider, seed.Model)
 	}
 	defer func() {
 		if endChunk := translator.EnsureStreamClosed(sessionKey); len(endChunk) > 0 {
@@ -316,6 +334,12 @@ func sseToClaudeJSON(raw []byte) ([]byte, bool) {
 func (h *ChatHandler) handleJSONResponse(ctx context.Context, w http.ResponseWriter, upstream io.Reader, translate bool, metrics *streamMetrics) error {
 	body, err := io.ReadAll(io.LimitReader(upstream, constants.MaxUpstreamBodyBytes))
 	if err != nil {
+		// The watchdog aborted a stalled upstream mid-body (#2322): what is
+		// in hand is a fragment, so report 502 and let combo fallback rotate
+		// instead of surfacing an opaque transport error.
+		if errors.Is(err, internalproxy.ErrStreamStall) {
+			return internalproxy.UpstreamFailure(http.StatusBadGateway, internalproxy.StalledWhileBuffering)
+		}
 		return fmt.Errorf("read upstream response body: %w", err)
 	}
 
@@ -338,11 +362,12 @@ func (h *ChatHandler) handleJSONResponse(ctx context.Context, w http.ResponseWri
 		body = leadingJSON
 	}
 
-	if armed, canFallback := internalproxy.ZeroContentProbe(ctx); armed && internalproxy.IsZeroContentResponse(body) {
+	if armed, canFallback := internalproxy.ZeroContentProbe(ctx); armed && internalproxy.IsFlakyResponse(body) {
 		if canFallback {
-			return &internalproxy.ZeroContentError{Body: body}
+			return internalproxy.FlakyResponseError(body)
 		}
-		// The last member of a combo serves its zero-content response normally (FR3).
+		// The last member of a combo serves its flaky response normally
+		// (FR3): the anti-flaky guard fails open rather than erroring.
 	} else if err := internalproxy.EmptyUpstreamError(body); err != nil && !internalproxy.EmptyCompletionAllowed(ctx) {
 		return err
 	}
@@ -360,6 +385,20 @@ func (h *ChatHandler) handleJSONResponse(ctx context.Context, w http.ResponseWri
 		return guardrailBlockedError()
 	}
 	body = filtered
+	// Operator post-call hooks (issue #2715): observe or rewrite the answer
+	// after the guardrail pass and before any client dialect is rendered, so
+	// a hook sees the model's own words and its mutation reaches both write
+	// paths. A blocking hook failure withholds the answer. The stage rides
+	// the context from the dispatch site; no stage means no hooks configured.
+	if hookStage := guardrails.HookStageFromContext(ctx); hookStage != nil {
+		var hooked []byte
+		var herr error
+		hooked, herr = hookStage.RunPost(ctx, body)
+		if herr != nil {
+			return herr
+		}
+		body = hooked
+	}
 	// A model asked for machine-readable JSON may still answer with a ```json
 	// fence. Unwrap it here — after the guardrail has seen the model's own
 	// words, before either write path hands bytes to the client — so the
@@ -402,7 +441,7 @@ func (h *ChatHandler) handleJSONResponse(ctx context.Context, w http.ResponseWri
 		return nil
 	}
 
-	translated, usage, err := translator.TranslateOpenAIToClaude(body)
+	translated, usage, err := translator.TranslateOpenAIToClaude(body, translator.PricingSeedFromContext(ctx))
 	if err == nil && usage != nil {
 		translator.SetUsage(ctx, usage)
 	}

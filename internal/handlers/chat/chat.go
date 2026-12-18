@@ -2,6 +2,7 @@ package chat
 
 import (
 	json "9router/proxy/internal/fastjson"
+	"9router/proxy/internal/guardrails"
 	"9router/proxy/internal/handlerutil"
 	"9router/proxy/internal/jsonfence"
 	"9router/proxy/internal/log"
@@ -64,6 +65,14 @@ func (h *ChatHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Reque
 	// keys, resolution, translation, upstream dispatch — sees one body that
 	// no longer carries the client-only field.
 	prefs, body := takeProviderPreferences(body)
+	// Opt-in prompt templates (issue #2706): a message whose whole content is
+	// template://<slug> expands here, before anything keys on the body — the
+	// caches and resolution must see the expanded content, not the ref.
+	expanded, ok := h.expandChatTemplatesOr400(w, body)
+	if !ok {
+		return
+	}
+	body = expanded
 	// The steer's canonical bytes: both cache keys fold them in, so a
 	// request steered away from a provider can never be answered by an
 	// entry that provider produced.
@@ -124,17 +133,33 @@ func (h *ChatHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Reque
 	// request parked in a combo fallback or a slow upstream still expires.
 	ctx, cancelDeadline := WithTotalRequestDeadline(ctx, h.totalRequestTimeout(ctx))
 	defer cancelDeadline()
+	// Exclusive-lease headers: the owner identity and the generation fence
+	// ride the request, and the lease it claims is released when the request
+	// ends (spec: src/lib/exclusiveLeaseIsolation.ts).
+	ctx, leaseErr := withExclusiveLeaseRequest(ctx, r, requestKey(r))
+	if leaseErr != nil {
+		writeLeaseRefusal(w, leaseErr)
+		return
+	}
+	defer releaseExclusiveLeaseFromContext(ctx)
 	ctx = executor.WithCodexLiteHeader(ctx, r.Header.Get(executor.CodexResponsesLiteHeader))
 	// X-9Router-Token-Saver: off|0|false|bypass opts the whole request out of
 	// every token saver; the flag travels on ctx to applyTokenSavers.
 	if isTokenSaverBypassValue(r.Header.Get("X-9Router-Token-Saver")) {
 		ctx = WithTokenSaverBypass(ctx)
 	}
+	// Helicone-Omit-Request/Omit-Response (#2691): the caller can stop this
+	// request's bodies from being stored; the flags travel on ctx to
+	// logUsage/LogFailure.
+	ctx = withLogOmission(ctx, r)
 	// Provider-scope limit state travels with the request: what one attempt
 	// learns (this provider is full) must steer the next one, and must not
 	// outlive the request (docs/provider-limits-plan.md D7).
 	ctx = withProviderLimitState(ctx)
 	ctx = handlerutil.WithClientAnthropicBeta(ctx, r.Header.Get("anthropic-beta"))
+	// The Claude OAuth fingerprint reads the caller's UA/X-App/beta and, for a
+	// native Claude Code client, its per-request ids.
+	ctx = handlerutil.WithClientFingerprintHeaders(ctx, r.Header)
 	ctx = handlerutil.WithClientAnthropicVersion(ctx, r.Header.Get("anthropic-version"))
 	ctx = translator.WithRequestedModel(ctx, stripModelContextMarker(modelName))
 	ctx = thinking.WithSuffixIntent(ctx, suffixIntent)
@@ -149,6 +174,16 @@ func (h *ChatHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Reque
 	// down, behind the combo fallback loop, so the intent has to travel.
 	if jsonfence.Wants(body) {
 		ctx = jsonfence.With(ctx)
+	}
+	// Response JSON-schema validation (#2719): a request carrying
+	// response_format json_schema arms the outbound check. The schema is
+	// compiled here, where the client's own body is in hand — later stages
+	// may downgrade json_schema to json_object for providers that cannot
+	// honor it, and the answer must still be judged against what the caller
+	// asked for. A request without a schema compiles nothing.
+	if rs := guardrails.CompileResponseSchemaFromBody(body); rs != nil {
+		rs.Audit = h.guardrailAudit()
+		ctx = guardrails.WithResponseSchema(ctx, rs)
 	}
 
 	// Check prompt/response cache for non-streaming requests before model
@@ -166,6 +201,19 @@ func (h *ChatHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Reque
 		ctx = semanticcache.WithSteer(ctx, steer)
 	}
 	ctx = withProviderPreferences(ctx, prefs)
+	// Request-level routing tags (issue #2677): metadata.tags narrows the
+	// connection pool; they ride ctx like the provider steer.
+	ctx = withRoutingTags(ctx, resolveRequestRoutingTags(body))
+	// Per-request cache controls (#2687): X-9Router-Cache no-cache|bypass|
+	// force-refresh|no-store plus TTL/namespace headers ride ctx into both
+	// cache layers, where they may only narrow what the operator allows.
+	cacheCtl := parseCacheControl(r.Header)
+	ctx = semanticcache.WithCacheControl(ctx, cacheCtl)
+	// Tag-based spend budgets (#2716): a tag whose ceiling is spent refuses
+	// here, before any dispatch or cache answer is written.
+	if h.enforceTagBudget(w, r, ctx) {
+		return
+	}
 	if !reqBody.Stream && h.SemanticCache != nil && h.SemanticCache.Enabled() {
 		var openAIReq translator.OpenAIRequest
 		if err := json.Unmarshal(body, &openAIReq); err == nil {
@@ -200,14 +248,18 @@ func (h *ChatHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Reque
 	// to avoid.
 	if !reqBody.Stream && h.PromptCache != nil && h.TokenSaver != nil && h.TokenSaver.PromptCacheEnabled() {
 		if key, ok := promptcache.HashRequest(reqBody.Model, body, steer); ok {
-			if entry, hit := h.PromptCache.Get(key); hit {
-				w.Header().Set("Content-Type", entry.ContentType)
-				w.Header().Set("X-Cache", "HIT")
-				w.Header().Set("X-Prompt-Cache", "exact")
-				w.WriteHeader(entry.StatusCode)
-				_, _ = w.Write(entry.Body)
-				log.Info("chat", "prompt cache hit", "model", reqBody.Model, "bytes", len(entry.Body))
-				return
+			// A bypass or force-refresh request skips the exact layer's
+			// lookup too — the capture below still stores the fresh answer.
+			if !cacheCtl.Bypass && !cacheCtl.ForceRefresh {
+				if entry, hit := h.PromptCache.Get(key); hit {
+					w.Header().Set("Content-Type", entry.ContentType)
+					w.Header().Set("X-Cache", "HIT")
+					w.Header().Set("X-Prompt-Cache", "exact")
+					w.WriteHeader(entry.StatusCode)
+					_, _ = w.Write(entry.Body)
+					log.Info("chat", "prompt cache hit", "model", reqBody.Model, "bytes", len(entry.Body))
+					return
+				}
 			}
 			// Store on the way out. The writer is only armed when the request is
 			// hashable, so a miss on an unhashable body never allocates a
@@ -215,7 +267,8 @@ func (h *ChatHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Reque
 			capture := &cacheCaptureWriter{ResponseWriter: w}
 			w = capture
 			defer func() {
-				if capture.statusCode == http.StatusOK && capture.body.Len() > 0 {
+				// no-store opts this response out of the exact layer too.
+				if capture.statusCode == http.StatusOK && capture.body.Len() > 0 && !cacheCtl.NoStore {
 					// The per-entry cap is read from the cache rather than
 					// assumed here, so the two cannot disagree about what is
 					// storable.
@@ -250,7 +303,20 @@ func (h *ChatHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Reque
 		body = trimmed
 	}
 
-	requiredCaps := DetectRequiredCapabilities(body)
+	// One decode of the body serves the capability scan below and the
+	// single-model rewrite in handleSingleModel. A stage that rewrites the
+	// bytes (the key-context trim above, the legacy-media strip below)
+	// invalidates the holder automatically — the next scan or rewrite
+	// compares the bytes it is handed against the decoded ones and decodes
+	// for itself when they differ.
+	ctx = withChatBodyDecode(ctx, body)
+
+	var requiredCaps map[string]bool
+	if m := peekChatBodyDecode(ctx, body); m != nil {
+		requiredCaps = DetectRequiredCapabilitiesMap(m)
+	} else {
+		requiredCaps = DetectRequiredCapabilities(body)
+	}
 
 	if len(modelInfo.ComboModels) > 0 {
 		augmented, comboStrategy, injected := h.applyCapacityAdapter(ctx, modelInfo.ComboModels, requiredCaps, modelInfo.Strategy, reqBody.Model, requestKeyID(r))
@@ -345,10 +411,16 @@ func (h *ChatHandler) applyCapacityAdapter(ctx context.Context, comboModels []st
 // handleSingleModel resolves a single ModelInfo and forwards the request upstream.
 func (h *ChatHandler) handleSingleModel(ctx context.Context, w http.ResponseWriter, body []byte, modelInfo *ModelInfo, isStream bool, translateResponse bool) {
 	cw := newCommittedResponseWriter(w)
-	var upstreamBody map[string]any
-	if err := json.Unmarshal(body, &upstreamBody); err != nil {
-		handlerutil.WriteJSONError(cw, http.StatusBadRequest, "failed to parse request body")
-		return
+	// The capability scan's decode rides ctx when nothing rewrote the body
+	// since; take it once instead of decoding the MB-class body again. Any
+	// rewrite in between (a trim, a media strip, a token saver) leaves the
+	// holder stale and this decode runs as before.
+	upstreamBody, shared := takeChatBodyDecode(ctx, body)
+	if !shared {
+		if err := json.Unmarshal(body, &upstreamBody); err != nil {
+			handlerutil.WriteJSONError(cw, http.StatusBadRequest, "failed to parse request body")
+			return
+		}
 	}
 	// The client's model id is the jailbreak key; rewrite the body to the
 	// resolved upstream model first, then inject against the original id.
@@ -361,6 +433,12 @@ func (h *ChatHandler) handleSingleModel(ctx context.Context, w http.ResponseWrit
 		handlerutil.WriteJSONError(w, http.StatusInternalServerError, "failed to marshal upstream request")
 		return
 	}
+	// The rewrite's map is the decode of the bytes it just produced, so
+	// re-stash it for the outbound filter: on this plain path the filter
+	// takes that decode instead of paying a third full-body decode. A stage
+	// in between that rewrites the bytes leaves the holder stale, and the
+	// filter decodes as before.
+	ctx = withChatBodyDecodeMap(ctx, upstreamJSON, upstreamBody)
 
 	result := h.handleAccountFallback(ctx, cw, modelInfo.Provider, modelInfo.Model, modelInfo.ConnectionID, upstreamJSON, isStream, translateResponse, "/v1/chat/completions")
 	if result != nil {

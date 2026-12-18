@@ -449,7 +449,7 @@ export function parseQuotaData(provider: string, data: unknown): NormalizedQuota
             quotaStatus: 'unknown',
             used: 0,
             total: 0,
-            emptyMessage: (d.message as string) || 'Ollama Cloud connected. No usage limits reported.',
+            emptyMessage: (d.message as string) || 'Ollama Cloud did not report quota data for this connection.',
             message: (d.message as string) || undefined,
           })
         }
@@ -612,6 +612,20 @@ export function parseQuotaData(provider: string, data: unknown): NormalizedQuota
       const orderB = orderMap.get(keyB) ?? 999
       return orderA - orderB
     })
+  }
+
+  // Burn-rate fields (issue #2680) ride the raw row keyed by the row's own
+  // window key; copy them onto the normalized row so QuotaTable can show the
+  // forecast without re-parsing the raw payload.
+  if (d.quotas) {
+    for (const row of normalizedQuotas) {
+      const key = row.modelKey ?? row.quotaType ?? row.name
+      const raw = key ? d.quotas[key] : undefined
+      if (!raw) continue
+      if (typeof raw.burnFractionPerHour === 'number') row.burnFractionPerHour = raw.burnFractionPerHour
+      if (typeof raw.burnResetAt === 'string') row.burnResetAt = raw.burnResetAt
+      if (typeof raw.burnObservedAt === 'string') row.burnObservedAt = raw.burnObservedAt
+    }
   }
 
   return normalizedQuotas

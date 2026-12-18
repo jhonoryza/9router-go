@@ -74,6 +74,7 @@ func (h *ChatHandler) logUsage(ctx context.Context, info *UsageLogInfo, usage *t
 	if usage == nil {
 		usage = &translator.OpenAIUsage{}
 	}
+	omit := logOmissionFromContext(ctx)
 
 	var ttftMs int64
 	var respContent string
@@ -183,6 +184,9 @@ func (h *ChatHandler) logUsage(ctx context.Context, info *UsageLogInfo, usage *t
 		PromptTokens: usagePrompt, CompletionTkns: usageCompletion,
 		Cost: cost, Status: "success", TotalTokens: usageTotal,
 		Meta: metaJSON, TokensJSON: tokensJSON, ClientKey: clientKey,
+		// #2716: the tags the budget gate measured this request under, so the
+		// next one reads its spend from the rows its own turns wrote.
+		Tags: tagLedgerAttribution(ctx),
 	}
 
 	// Prometheus mirrors the row that was just inserted: a request is counted
@@ -220,6 +224,7 @@ func (h *ChatHandler) logUsage(ctx context.Context, info *UsageLogInfo, usage *t
 			ActualCacheReadTokens:  cachedTokens,
 			ActualCacheWriteTokens: cacheCreationTokens,
 			SkipReason:             skipReason,
+			RTKCategoryCounts:      info.RTKCategoryCounts,
 		}
 		compressionRepo := h.Repo
 		enqueueUsageWrite(func() {
@@ -230,8 +235,15 @@ func (h *ChatHandler) logUsage(ctx context.Context, info *UsageLogInfo, usage *t
 	_ = json.Unmarshal(requestBody, &openaiReq)
 	tools := detection.ExtractToolCallsFromOpenAIMessages(openaiReq.Messages)
 	findings := detection.DetectLoops(tools, "")
+	// A body the caller asked to omit is never captured into the row — the
+	// extraction is skipped, not run and redacted. The response capture above
+	// stays: deriveUsageEvidence reads it for the accounting metadata the
+	// usageHistory row stores, and only the detail row's body field drops it.
+	var reqMsgs []loggedMessage
+	if !omit.omitRequest {
+		reqMsgs = extractMessagesForLogging(openaiReq.Messages)
+	}
 	var loopWarning string
-	reqMsgs := extractMessagesForLogging(openaiReq.Messages)
 
 	// The five base keys are always stored, zero included; the rest stay zero
 	// unless the upstream or the compressor reported them, which the omitzero
@@ -280,6 +292,16 @@ func (h *ChatHandler) logUsage(ctx context.Context, info *UsageLogInfo, usage *t
 		Response:       requestDetailResponse{Content: collapseOversizedDataURLForLog(respContent)},
 	}
 	row.Request.Messages = reqMsgs
+	// The header may only narrow the operator's mode — shouldLogRequestDetail
+	// still decides whether this row exists — so the row keeps its accounting
+	// fields and each omitted body is replaced by the marker the dashboard's
+	// payload view shows.
+	if omit.omitRequest {
+		row.Request.Messages = []loggedMessage{{Content: omitMarker}}
+	}
+	if omit.omitResponse {
+		row.Response.Content = omitMarker
+	}
 	if len(findings) > 0 {
 		row.Anomalies = findings
 		loopWarning = findings[0].Message
@@ -288,12 +310,17 @@ func (h *ChatHandler) logUsage(ctx context.Context, info *UsageLogInfo, usage *t
 		if attempts := rec.Snapshot(); len(attempts) > 0 {
 			row.Attempts = attempts
 		}
+		if decision := rec.RouteDecision(info, "success", http.StatusOK, latencyMs); len(decision) > 0 {
+			row.Decision = decision
+		}
 	}
 	// The settings read decides the row's fate: the mask runs only when a row
 	// will actually be written, so "off"/"errors_only" on a success pays no
-	// scan for a payload that is never stored. The row goes to disk, so a
-	// credential the client pasted is masked out of it before the write.
-	logDetail := h.shouldLogRequestDetail(ctx, false)
+	// scan for a payload that is never stored. Tail sampling narrows the same
+	// decision on a success: a fast trace survives only by the sample rate.
+	// The row goes to disk, so a credential the client pasted is masked out
+	// of it before the write.
+	logDetail := h.shouldLogRequestDetail(ctx, false) && h.keepSampledTrace(ctx, latencyMs)
 	reqData, err := json.Marshal(row)
 	if err != nil {
 		log.Error("usage", "marshal request detail failed", "error", err)
@@ -341,5 +368,6 @@ func (h *ChatHandler) logUsage(ctx context.Context, info *UsageLogInfo, usage *t
 		CachedTokens:     cachedTokens,
 		Status:           "ok",
 		LoopWarning:      loopWarning,
+		RequestID:        reqID,
 	}, h.Repo)
 }

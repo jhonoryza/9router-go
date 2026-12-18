@@ -42,6 +42,7 @@ type RawFilterRules struct {
 	MaxLines         int              `json:"maxLines"`
 	HeadLines        int              `json:"headLines"`
 	TailLines        int              `json:"tailLines"`
+	MinLines         int              `json:"minLines"`
 	OnEmpty          string           `json:"onEmpty"`
 }
 
@@ -77,6 +78,7 @@ type RTKFilter struct {
 	MaxLines         int
 	HeadLines        int
 	TailLines        int
+	MinLines         int
 	OnEmpty          string
 }
 
@@ -219,6 +221,7 @@ func LoadFilters() []*RTKFilter {
 				MaxLines:         raw.Rules.MaxLines,
 				HeadLines:        raw.Rules.HeadLines,
 				TailLines:        raw.Rules.TailLines,
+				MinLines:         raw.Rules.MinLines,
 				OnEmpty:          raw.Rules.OnEmpty,
 			}
 			loadedFilters = append(loadedFilters, f)
@@ -285,8 +288,8 @@ var reStructuredJSON = regexp.MustCompile(`\A\s*[[{][\s\S]*[\]}]\s*\z`)
 // kind of payload a line-based filter would corrupt.
 //
 // The check stays deliberately permissive. This gate exists so a body v2 would
-// reject still reaches the model intact rather than being filtered line by line,
-// so duplicate names and invalid UTF-8 must not fail it; IsValid rejects both
+// reject still reaches the model intact rather than being filtered line by
+// line, so duplicate names and invalid UTF-8 must not fail it; IsValid rejects both
 // by default. AllowDuplicateNames and AllowInvalidUTF8 restore what a lenient
 // reader accepts, leaving only genuine syntax errors to reject the payload.
 func isStructuredOutput(text string) bool {
@@ -295,6 +298,64 @@ func isStructuredOutput(text string) bool {
 		return false
 	}
 	return jsontext.Value(trimmed).IsValid(jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true))
+}
+
+// reHTTPStatusLine matches the status line of a curl-style exchange dump.
+var reHTTPStatusLine = regexp.MustCompile(`(?m)^HTTP/\d(?:\.\d)? \d{3}`)
+
+// isHTTPExchangeJSON reports whether text is an HTTP exchange (a status line
+// and headers) whose body is a JSON document.
+//
+// The structured-output gate above only fires when the whole payload is one
+// JSON document, so a curl dump — headers plus a JSON body — falls through to
+// the curl filter, whose include patterns keep the status line and the lines
+// starting with `{` or `<`. Every other body line is a data line, so a
+// pretty-printed JSON body is cut down to its opening brace and the model gets
+// a payload that no longer parses. The same rationale as isStructuredOutput
+// applies to the body half of an exchange, so it is detected on the body:
+// anything after the first blank line that parses as JSON passes through.
+func isHTTPExchangeJSON(text string) bool {
+	if !reHTTPStatusLine.MatchString(text) {
+		return false
+	}
+	sep := reBlankLineSeparator.FindStringIndex(text)
+	if sep == nil {
+		return false
+	}
+	body := strings.TrimSpace(text[sep[1]:])
+	if body == "" || (body[0] != '{' && body[0] != '[') {
+		return false
+	}
+	return jsontext.Value(body).IsValid(jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true))
+}
+
+var reBlankLineSeparator = regexp.MustCompile(`\r?\n\r?\n`)
+
+// commandGatedFilter returns the loaded filter with the given id when the
+// command-known lane names its commands and the filter is enabled — the gate
+// a JSON filter file provides for a Go-side stage. An empty command never
+// gates: these stages are command-scoped, so content alone (a Read of a
+// saved report) stays intact.
+func commandGatedFilter(id, command string, cfg RTKConfig) *RTKFilter {
+	if strings.TrimSpace(command) == "" {
+		return nil
+	}
+	cmd := normalizeCommand(strings.TrimSpace(command))
+	for _, f := range LoadFilters() {
+		if f.ID != id {
+			continue
+		}
+		if !IsFilterEnabled(f, cfg) {
+			return nil
+		}
+		for _, re := range f.Commands {
+			if re.MatchString(cmd) {
+				return f
+			}
+		}
+		return nil
+	}
+	return nil
 }
 
 // MatchFilter finds the highest priority matching enabled filter for the given text or command.
@@ -350,8 +411,9 @@ func MatchFilter(text string, command string, cfg RTKConfig) *RTKFilter {
 	// matters: it is the one filter whose command list names commands that
 	// produce JSON, and its includePatterns keep the structural lines and a
 	// few named keys, so applying it deletes every other data line and the
-	// result no longer parses.
-	if isStructuredOutput(text) {
+	// result no longer parses. An HTTP exchange whose body is a JSON document
+	// is the same shape with a header block in front, so it is guarded too.
+	if isStructuredOutput(text) || isHTTPExchangeJSON(text) {
 		return nil
 	}
 

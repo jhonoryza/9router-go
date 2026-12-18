@@ -5,6 +5,7 @@ import (
 	"9router/proxy/internal/models"
 	"context"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -291,6 +292,21 @@ func (r *Repo) SetApiKeyPeriodBudget(keyID string, limitMicros, limitTokens int6
 	return nil
 }
 
+// SetApiKeyDefaultTag sets the tag a key's requests inherit when they name
+// none of their own (#2716). Empty clears the inheritance. The value is
+// stored normalized (trimmed, lowercased) so the ledger write needs no
+// re-normalize and the column carries one canonical spelling.
+func (r *Repo) SetApiKeyDefaultTag(keyID, tag string) error {
+	_, err := r.db.ExecContext(context.Background(),
+		`UPDATE apiKeys SET defaultTag = ? WHERE id = ?`,
+		strings.ToLower(strings.TrimSpace(tag)), keyID,
+	)
+	if err != nil {
+		return fmt.Errorf("set api key default tag %s: %w", keyID, err)
+	}
+	return nil
+}
+
 // SetApiKeyContextLimit sets the largest context window one request from an
 // API key may use, in tokens.
 //
@@ -366,6 +382,19 @@ func (r *Repo) SetApiKeyName(keyID, name string) error {
 	)
 	if err != nil {
 		return fmt.Errorf("set api key name %s: %w", keyID, err)
+	}
+	return nil
+}
+
+// SetApiKeyNote stores the operator-facing note on a key (issue #2318). Like
+// the name it never reaches the wire; an empty value clears it.
+func (r *Repo) SetApiKeyNote(keyID, note string) error {
+	_, err := r.db.ExecContext(context.Background(),
+		`UPDATE apiKeys SET note = ? WHERE id = ?`,
+		note, keyID,
+	)
+	if err != nil {
+		return fmt.Errorf("set api key note %s: %w", keyID, err)
 	}
 	return nil
 }

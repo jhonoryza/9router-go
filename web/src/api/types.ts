@@ -28,6 +28,8 @@ export interface ProviderConnection {
   data: string // JSON string
   createdAt: string
   updatedAt: string
+  /** The connection's own default model (data JSON `defaultModel`). */
+  defaultModel?: string
   /** Masked hint of the stored credential; the raw secret is never listed. */
   apiKeyMasked?: string
   testStatus?: string | null
@@ -168,6 +170,11 @@ export interface APIKey {
    */
   key: string
   name: string | null
+  /**
+   * Operator-facing free-text note on the key (#2626). Empty or null when
+   * unset; the server trims it and stores a blank one as cleared.
+   */
+  note?: string | null
   machineId: string | null
   isActive: number
   createdAt: string
@@ -223,6 +230,12 @@ export interface APIKeyPolicy {
   metadata?: string
   /** Renames the key. An empty string clears the stored name. */
   name?: string
+  /**
+   * Operator-facing free-text note. Always sent as a string — empty clears
+   * the stored note, because the server reads a missing field as "leave it
+   * alone" and null would leave the note in place.
+   */
+  note?: string
   /** Plan template to inherit. An empty string detaches the key. */
   planId?: string
 /**
@@ -315,6 +328,14 @@ export interface GuardrailPolicy {
   updatedAt: string
 }
 
+export interface LoginLockout {
+  ip: string
+  fails: number
+  lockLevel: number
+  lockUntil: string
+  lastFailAt: string
+}
+
 export interface GuardrailLog {
   id: string
   tenantId: string
@@ -328,6 +349,12 @@ export interface GuardrailLog {
   reason?: string
   findings?: string
   createdAt: string
+}
+
+/** Read-only trigger statistics: one total per detector over the window. */
+export interface GuardrailStats {
+  days: number
+  totals: Record<string, number>
 }
 
 export interface VaultStatus {
@@ -654,3 +681,48 @@ export interface HermesResetResponse {
 }
 
 export type * from './types_cli'
+
+// Chaos Mode (OmniRoute parity): fan one task out to the selected providers
+// and compare the answers.
+export interface ChaosProviderOverride {
+  providerId: string
+  modelId?: string
+  enabled?: boolean
+}
+
+export interface ChaosConfig {
+  enabled: boolean
+  defaultMode: 'parallel' | 'collaborative'
+  providerOverrides: ChaosProviderOverride[]
+  systemPrompt?: string
+  timeoutMs: number
+  maxTokens: number
+}
+
+export interface ChaosRunInput {
+  task: string
+  providers?: string[]
+  mode?: 'parallel' | 'collaborative'
+  systemPrompt?: string
+  maxTokens?: number
+}
+
+export interface ChaosModelResult {
+  providerId: string
+  providerName: string
+  modelId: string
+  status: 'success' | 'error' | 'skipped'
+  content: string | null
+  error?: string
+  durationMs: number
+}
+
+export interface ChaosRunResult {
+  task: string
+  mode: 'parallel' | 'collaborative'
+  startedAt: string
+  totalProviders: number
+  totalResults: number
+  models: ChaosModelResult[]
+  summary?: string
+}

@@ -47,13 +47,18 @@ func DefaultRTKConfig() RTKConfig {
 
 // RTKCompressResult contains compression metrics and the compressed text.
 type RTKCompressResult struct {
-	OriginalTokens   int      `json:"originalTokens"`
-	CompressedTokens int      `json:"compressedTokens"`
-	SavedTokens      int      `json:"savedTokens"`
-	SavedPct         float64  `json:"savedPct"`
-	Text             string   `json:"text"`
-	DetectedCategory string   `json:"detectedCategory"`
-	TechniquesUsed   []string `json:"techniquesUsed"`
+	OriginalTokens   int     `json:"originalTokens"`
+	CompressedTokens int     `json:"compressedTokens"`
+	SavedTokens      int     `json:"savedTokens"`
+	SavedPct         float64 `json:"savedPct"`
+	Text             string  `json:"text"`
+	DetectedCategory string  `json:"detectedCategory"`
+	// MatchedFilter names the filter that did the compression — a filter id
+	// when one matched, otherwise the builtin category compressor ("git-status",
+	// "build", "test", "package", "container"). Empty when nothing rewrote the
+	// text, so it doubles as "was a filter responsible".
+	MatchedFilter  string   `json:"matchedFilter,omitempty"`
+	TechniquesUsed []string `json:"techniquesUsed"`
 }
 
 var (
@@ -104,6 +109,19 @@ func isCatEnabled(cfg RTKConfig, cat string) bool {
 		return true
 	}
 	return enabled
+}
+
+// filterEnabledByID reports whether a per-filter toggle disables the named
+// filter. It mirrors IsFilterEnabled's override rule for filters that have no
+// catalog entry to hang an *RTKFilter on (the Go-helper filters).
+func filterEnabledByID(cfg RTKConfig, id string) bool {
+	if cfg.Filters == nil {
+		return true
+	}
+	if enabled, ok := cfg.Filters[id]; ok {
+		return enabled
+	}
+	return true
 }
 
 // DeduplicateLines collapses consecutive identical lines into a summary count.
@@ -476,7 +494,7 @@ var (
 	reAnsiOSC           = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
 	rePytestBanner      = regexp.MustCompile(`=+\s+test session starts\s+=+`)
 	rePytestFailuresHdr = regexp.MustCompile(`(?m)^=+\s+(?:FAILURES|ERRORS)\s+=+\s*$`)
-	reGoTestFailLine    = regexp.MustCompile(`(?m)^--- FAIL:|^FAIL\b|^panic:`)
+	reGoTestFailLine    = regexp.MustCompile(`(?m)^--- FAIL:|^FAIL\t|^panic:`)
 	reGoTestJSON        = regexp.MustCompile(`"Action"\s*:\s*"(?:output|fail|pass|skip)"`)
 )
 
@@ -485,32 +503,50 @@ var (
 // command is unknown, content matching them is left untouched instead of
 // being truncated.
 var disabledContentFilters = map[string]bool{
-	"git-diff":       true,
-	"git-log":        true,
-	"shell-grep":     true,
-	"shell-ls":       true,
-	"generic-output": true,
+	"git-diff":         true,
+	"git-log":          true,
+	"shell-grep":       true,
+	"shell-ls":         true,
+	"generic-output":   true,
+	"docker-logs":      true,
+	"error-stacktrace": true,
 }
+
+// normalizeMinChars is the upstream normalize floor (RTK_PROXY_NORM default,
+// 7f621680): below it the text is left untouched instead of being rewritten.
+const normalizeMinChars = 400
 
 // normalizeToolResult strips a leading BOM, OSC/CSI escape sequences and
 // carriage-return redraws, and trims trailing blank lines — the upstream rtk
-// normalization stage (7f621680/fbd1af41). It returns the input unchanged
-// when nothing was removed, so content is never rewritten needlessly.
+// normalization stage (7f621680/fbd1af41). Sub-floor text is untouched, and
+// the result is returned only when it is strictly shorter, so content is
+// never rewritten needlessly.
 func normalizeToolResult(s string) string {
 	s = strings.TrimPrefix(s, "\ufeff")
+	if len(s) < normalizeMinChars {
+		return s
+	}
 	if !strings.Contains(s, "\x1b") && !strings.Contains(s, "\r") {
 		return s
 	}
 	orig := s
 	s = reAnsiOSC.ReplaceAllString(s, "")
 	s = reAnsi.ReplaceAllString(s, "")
-	// Carriage-return redraws: keep what was printed last on each line.
+	// Carriage-return redraws: keep what was printed last on each line. A
+	// trailing \r is a CRLF line ending, not a redraw — strip it first or the
+	// whole line collapses to empty.
 	lines := strings.Split(s, "\n")
 	for i, l := range lines {
 		if strings.Contains(l, "\r") {
-			parts := strings.Split(l, "\r")
-			lines[i] = parts[len(parts)-1]
+			l = strings.TrimSuffix(l, "\r")
+			if strings.Contains(l, "\r") {
+				parts := strings.Split(l, "\r")
+				l = parts[len(parts)-1]
+			}
 		}
+		// Trailing whitespace was never displayed (upstream normalizeLine
+		// trimEnd); leading whitespace is kept.
+		lines[i] = strings.TrimRight(l, " 	")
 	}
 	s = strings.Join(lines, "\n")
 	// Trim trailing blank lines.
@@ -527,6 +563,16 @@ func normalizeToolResult(s string) string {
 // the text is not a recognized failure-bearing test output.
 func compressTestFailuresVerbatim(s string) (string, bool) {
 	if rePytestBanner.MatchString(s) || rePytestFailuresHdr.MatchString(s) {
+		// The pytest filter strips ANSI itself before matching the FAILURES
+		// header (upstream pytest.js), so a colorized run is detected even
+		// when the normalize stage was skipped (sub-floor text).
+		if strings.Contains(s, "\x1b") {
+			stripped := reAnsiOSC.ReplaceAllString(s, "")
+			stripped = reAnsi.ReplaceAllString(stripped, "")
+			if len(stripped) < len(s) {
+				s = stripped
+			}
+		}
 		return compressPytestVerbatim(s)
 	}
 	if reGoTestJSON.MatchString(s) || reGoTestFailLine.MatchString(s) {
@@ -560,16 +606,19 @@ func compressGoTestVerbatim(s string) (string, bool) {
 		}
 		return CompressTestOutput(s, len(lines)), true
 	}
-	// go test -json stream: accumulate per-test output, emit failed tests'
-	// output verbatim, then the package summary lines.
+	// go test -json stream: keep only failed tests' output verbatim plus the
+	// summary header (upstream goTest filter: passing-test output is dropped,
+	// the counts survive).
 	type testOut struct {
-		name string
-		buf  []string
+		name   string
+		buf    []string
+		failed bool
 	}
 	var order []*testOut
 	byName := map[string]*testOut{}
 	pkgSummary := []string{}
-	passed, failed := 0, 0
+	pkgs := map[string]bool{}
+	passed, failed, skipped := 0, 0, 0
 	for _, line := range lines {
 		var ev struct {
 			Action  string `json:"Action"`
@@ -580,6 +629,7 @@ func compressGoTestVerbatim(s string) (string, bool) {
 		if err := json.Unmarshal([]byte(line), &ev); err != nil || ev.Action == "" {
 			continue
 		}
+		pkgs[ev.Package] = true
 		switch ev.Action {
 		case "output":
 			if ev.Test != "" {
@@ -590,16 +640,22 @@ func compressGoTestVerbatim(s string) (string, bool) {
 					order = append(order, t)
 				}
 				t.buf = append(t.buf, strings.TrimRight(ev.Output, "\n"))
-			} else {
+			} else if strings.TrimSpace(ev.Output) != "" {
 				pkgSummary = append(pkgSummary, strings.TrimRight(ev.Output, "\n"))
 			}
 		case "pass":
-			passed++
-		case "fail":
-			failed++
 			if ev.Test != "" {
-				key := ev.Package + "/" + ev.Test
-				if t := byName[key]; t != nil {
+				passed++
+			}
+		case "skip":
+			if ev.Test != "" {
+				skipped++
+			}
+		case "fail":
+			if ev.Test != "" {
+				failed++
+				if t := byName[ev.Package+"/"+ev.Test]; t != nil {
+					t.failed = true
 					t.buf = append(t.buf, "--- FAIL: "+ev.Test)
 				}
 			}
@@ -608,9 +664,17 @@ func compressGoTestVerbatim(s string) (string, bool) {
 	if failed == 0 {
 		return "", false
 	}
+	header := fmt.Sprintf("Go test: %d passed, %d failed in %d packages", passed, failed, len(pkgs))
+	if skipped > 0 {
+		header += fmt.Sprintf(", %d skipped", skipped)
+	}
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "Go test: %d passed, %d failed\n", passed, failed)
+	sb.WriteString(header)
+	sb.WriteByte('\n')
 	for _, t := range order {
+		if !t.failed {
+			continue
+		}
 		for _, l := range t.buf {
 			sb.WriteString(l)
 			sb.WriteByte('\n')
@@ -646,6 +710,74 @@ func CompressTextDetailed(text string, cfg RTKConfig) RTKCompressResult {
 // originating command is known. An empty command means the command could not
 // be resolved, and only the content-scoped filters apply in that case.
 func CompressTextDetailedWithCommand(text string, command string, cfg RTKConfig) RTKCompressResult {
+	return compressTextDetailed(text, command, command != "", cfg)
+}
+
+// compressTextWithTool is the tool-known/command-unknown lane (upstream
+// 7f621680): the tool name gates only the normalize stage — known non-Read
+// tool output is normalized, unknown-tool output is untouched — while filter
+// matching stays content-scoped like the empty-command path.
+func compressTextWithTool(text string, toolName string, cfg RTKConfig) string {
+	return compressTextDetailed(text, "", toolName != "", cfg).Text
+}
+
+// compressTextWithToolDetailed is compressTextWithTool with the metrics.
+func compressTextWithToolDetailed(text string, toolName string, cfg RTKConfig) RTKCompressResult {
+	return compressTextDetailed(text, "", toolName != "", cfg)
+}
+
+// buildLaneMinSavePct is the share of the body a build lane's collapse must
+// save before the rewrite is kept (issues #2666/#2667: "saves <30% of the
+// body" — a filter that saves almost nothing must not rewrite the text).
+const buildLaneMinSavePct = 30
+
+// buildLaneEnabled mirrors IsFilterEnabled for the command-known build lanes
+// whose JSON filters supply command gating and catalog visibility: the
+// per-filter override wins, then the category switch.
+func buildLaneEnabled(cfg RTKConfig, id string) bool {
+	return IsFilterEnabled(&RTKFilter{ID: id, Category: "build"}, cfg)
+}
+
+// compressBuildLane dispatches the build filters whose collapse needs state
+// across lines — the JSON rule schema's collapsePatterns dedupes identical
+// trimmed lines only, and a module-download run, a gcc warning signature and
+// a ninja progress run all differ line by line. Each lane owns one command
+// family and claims the body whenever its filter is enabled, so a
+// sub-threshold body passes through untouched instead of falling through to
+// the generic filter. claimed is false when no lane owns the command; id is
+// non-empty (and out the rewritten body) only when the lane actually
+// collapsed something.
+func compressBuildLane(text, command string, cfg RTKConfig) (out string, id string, claimed bool) {
+	switch {
+	case reGoBuildLaneCommand.MatchString(command):
+		if !buildLaneEnabled(cfg, "build-go") {
+			return "", "", false
+		}
+		if collapsed, changed := compressGoBuildOutput(text); changed {
+			return collapsed, "build-go", true
+		}
+		return "", "", true
+	case reGoCppLaneCommand.MatchString(command):
+		if !buildLaneEnabled(cfg, "build-cpp") {
+			return "", "", false
+		}
+		if collapsed, changed := compressGoCppOutput(text); changed {
+			return collapsed, "build-cpp", true
+		}
+		return "", "", true
+	case reNinjaLaneCommand.MatchString(command):
+		if !buildLaneEnabled(cfg, "build-ninja") {
+			return "", "", false
+		}
+		if collapsed, changed := compressNinjaOutput(text); changed {
+			return collapsed, "build-ninja", true
+		}
+		return "", "", true
+	}
+	return "", "", false
+}
+
+func compressTextDetailed(text string, command string, normalizeKnown bool, cfg RTKConfig) RTKCompressResult {
 	origLen := len(text)
 	origTokens := (origLen + 3) / 4
 	if origLen == 0 {
@@ -662,6 +794,7 @@ func CompressTextDetailedWithCommand(text string, command string, cfg RTKConfig)
 
 	maxLines, maxChars := resolveLimits(cfg)
 	techniques := make([]string, 0, 4)
+	matched := ""
 	curr := text
 
 	// 1. Line deduplication
@@ -672,7 +805,12 @@ func CompressTextDetailedWithCommand(text string, command string, cfg RTKConfig)
 		}
 	}
 
-	trimmed := normalizeToolResult(strings.TrimSpace(curr))
+	base := curr
+	trimmed := strings.TrimSpace(base)
+	normalized := trimmed
+	if normalizeKnown {
+		normalized = normalizeToolResult(trimmed)
+	}
 	cat := DetectCategory(trimmed)
 
 	// 2. Test-failure payloads are kept verbatim before any line-capped
@@ -681,67 +819,176 @@ func CompressTextDetailedWithCommand(text string, command string, cfg RTKConfig)
 	if c, ok := compressTestFailuresVerbatim(trimmed); ok {
 		curr = c
 		cat = "test"
+		matched = "test"
 		techniques = append(techniques, "test-failures-verbatim")
-	} else {
-		// 3. Filter matching (OmniRoute 55 RTK Filters & category filtering).
-		// Content-only matching (empty command) skips the lossy filters that
-		// upstream disables on autodetect (DISABLED_FILTERS): git-diff,
-		// git-log, grep, tree/ls and the smart-truncate catch-all.
-		matchedFilter := MatchFilter(trimmed, command, cfg)
-		if command == "" && matchedFilter != nil && disabledContentFilters[matchedFilter.ID] {
-			matchedFilter = nil
+		// An all-pass run comes back unchanged, so a coverage table in it is
+		// still intact here and can collapse (#2669). A rewritten failure
+		// section is left alone — it wins verbatim.
+		if curr == base {
+			if c2, did := applyCoverageStage(curr, command, cfg); did {
+				curr = c2
+				matched = "test-coverage"
+				techniques = append(techniques, "test-coverage")
+			}
 		}
-		if matchedFilter != nil {
-			cat = matchedFilter.Category
-			filtered, filterTechs := ApplyRTKFilter(matchedFilter, trimmed, maxLines)
-			if filtered != trimmed {
-				curr = filtered
-				techniques = append(techniques, filterTechs...)
+	} else if out, id, claimed := compressBuildLane(trimmed, command, cfg); claimed {
+		// 2b. Command-known build lanes (build-go/build-cpp/build-ninja):
+		// collapses that need state across lines the JSON rule schema cannot
+		// express. The lane claims the command whenever its filter is
+		// enabled, so a sub-threshold body passes through untouched (curr
+		// keeps the pre-normalization base) instead of falling through to
+		// the generic filter.
+		if id != "" {
+			curr = out
+			cat = "build"
+			matched = id
+			techniques = append(techniques, id)
+		}
+	} else {
+		// 2c. Command-gated Go stages: threshold collapse for coverage
+		// tables (#2669) and offset-insensitive run collapse for hexdump
+		// rows (#2671) are not expressible in the JSON rule schema, so they
+		// run before the filter match; when they decline, the JSON filters
+		// apply as before.
+		if c, did := applyCoverageStage(trimmed, command, cfg); did {
+			curr = c
+			cat = "test"
+			matched = "test-coverage"
+			techniques = append(techniques, "test-coverage")
+		} else if c, did := applyHexdumpStage(trimmed, command, cfg); did {
+			curr = c
+			matched = "hexdump"
+			techniques = append(techniques, "hexdump")
+		} else {
+			// 3. Filter matching (OmniRoute 55 RTK Filters & category filtering).
+			// Content-only matching (empty command) skips the lossy filters that
+			// upstream disables on autodetect (DISABLED_FILTERS): git-diff,
+			// git-log, grep, tree/ls and the smart-truncate catch-all.
+			matchedFilter := MatchFilter(trimmed, command, cfg)
+			if command == "" && matchedFilter != nil && disabledContentFilters[matchedFilter.ID] {
+				matchedFilter = nil
 			}
-		} else if isCatEnabled(cfg, cat) {
-			switch cat {
-			case "git":
-				// git-diff and git-log are disabled lossy filters upstream:
-				// only the non-destructive git-status tip stripping applies.
-				if strings.Contains(trimmed, "On branch ") || strings.Contains(trimmed, "Changes to be committed:") {
-					c := CompressGitStatus(trimmed)
-					if c != trimmed {
-						curr = c
-						techniques = append(techniques, "git-status-filter")
+			// Min-save floor: a stream under the filter's minLines passes
+			// through untouched. The count is of the stream as it arrived — the
+			// line-dedup step above has already collapsed identical runs by the
+			// time the filter sees the text (kubectl-logs #2670).
+			if matchedFilter != nil && matchedFilter.MinLines > 0 && strings.Count(text, "\n")+1 < matchedFilter.MinLines {
+				matchedFilter = nil
+			}
+			if matchedFilter != nil {
+				cat = matchedFilter.Category
+				// Cross-line rewrites the JSON rule schema cannot express: a
+				// lockfile hunk counter needs file state across lines, request
+				// collapsing needs a per-(method,path) counter, depth elision
+				// needs tree depth. They run BEFORE the filter's own rules, so
+				// the collapsed body — not the raw flood — is what the filter's
+				// line cap then sees.
+				body := trimmed
+				switch matchedFilter.ID {
+				case "git-diff":
+					if filterEnabledByID(cfg, "git-diff-lockfile") {
+						if c, did := collapseGitDiffLockfile(body); did {
+							body = c
+							techniques = append(techniques, "git-diff-lockfile")
+						}
+					}
+				case "devserver-requests":
+					if c, did := collapseDevserverRequests(body); did {
+						body = c
+						techniques = append(techniques, "devserver-requests")
+					}
+				case "npm-ls":
+					if c, did := collapseNpmLs(body); did {
+						body = c
+						techniques = append(techniques, "npm-ls")
 					}
 				}
-			case "build":
-				c := CompressBuildOutput(trimmed, maxLines)
-				if c != trimmed {
-					curr = c
-					techniques = append(techniques, "build-filter")
+				filtered, filterTechs := ApplyRTKFilter(matchedFilter, body, maxLines)
+				// A filter that saves nothing must not grow the text either
+				// (upstream keeps the base whenever out >= bytesIn).
+				if filtered != body && len(filtered) < len(body) {
+					matched = matchedFilter.ID
+					curr = filtered
+					techniques = append(techniques, filterTechs...)
+				} else if body != trimmed && len(body) < len(trimmed) {
+					// The cross-line helper did the shrinking and the filter's
+					// own rules saved nothing on top of it.
+					matched = matchedFilter.ID
+					curr = body
 				}
-			case "test":
-				c := CompressTestOutput(trimmed, maxLines)
-				if c != trimmed {
-					curr = c
-					techniques = append(techniques, "test-filter")
-				}
-			case "package":
-				c := CompressPackageOutput(trimmed, maxLines)
-				if c != trimmed {
-					curr = c
-					techniques = append(techniques, "package-filter")
-				}
-			case "docker", "system":
-				// tree and grep are disabled lossy filters upstream; only
-				// the non-destructive table compression applies.
-				if reDockerPsHeader.MatchString(trimmed) || reKubectlGetHeader.MatchString(trimmed) || rePsAuxHeader.MatchString(trimmed) || reLsLine.MatchString(trimmed) {
-					c := CompressContainerOutput(trimmed, maxLines)
+			} else if isCatEnabled(cfg, cat) {
+				switch cat {
+				case "git":
+					// git-diff and git-log are disabled lossy filters upstream:
+					// only the non-destructive git-status tip stripping applies.
+					if strings.Contains(trimmed, "On branch ") || strings.Contains(trimmed, "Changes to be committed:") {
+						c := CompressGitStatus(trimmed)
+						if c != trimmed {
+							curr = c
+							matched = "git-status"
+							techniques = append(techniques, "git-status-filter")
+						}
+					}
+				case "build":
+					c := CompressBuildOutput(trimmed, maxLines)
 					if c != trimmed {
 						curr = c
-						techniques = append(techniques, "system-table-filter")
+						matched = "build"
+						techniques = append(techniques, "build-filter")
 					}
+				case "test":
+					c := CompressTestOutput(trimmed, maxLines)
+					if c != trimmed {
+						curr = c
+						matched = "test"
+						techniques = append(techniques, "test-filter")
+					}
+				case "package":
+					c := CompressPackageOutput(trimmed, maxLines)
+					if c != trimmed {
+						curr = c
+						matched = "package"
+						techniques = append(techniques, "package-filter")
+					}
+				case "docker", "system":
+					// tree and grep are disabled lossy filters upstream; only
+					// the non-destructive table compression applies.
+					if reDockerPsHeader.MatchString(trimmed) || reKubectlGetHeader.MatchString(trimmed) || rePsAuxHeader.MatchString(trimmed) || reLsLine.MatchString(trimmed) {
+						c := CompressContainerOutput(trimmed, maxLines)
+						if c != trimmed {
+							curr = c
+							matched = "system-table"
+							techniques = append(techniques, "system-table-filter")
+						}
+					}
+				default:
+					// General fallback: smart-truncate is a disabled filter
+					// upstream, so unrecognized content is left untouched.
 				}
-			default:
-				// General fallback: smart-truncate is a disabled filter
-				// upstream, so unrecognized content is left untouched.
 			}
+		}
+	}
+
+	// A filter that saves nothing must not discard the normalization: the
+	// normalized base is the fallback output (upstream 7f621680 `out = base`).
+	if curr == base && normalized != trimmed {
+		curr = normalized
+		techniques = append(techniques, "normalize")
+	}
+
+	// 3.5 Base64 blobs are mid-line runs no line-based filter can reach.
+	// They ride the tool-known/command-known lane beside normalizeToolResult
+	// (unknown-tool content is never rewritten, matching the
+	// disabledContentFilters discipline for lossy content matching), and the
+	// marker keeps JSON parseable so the rewrite never fights the
+	// isStructuredOutput guard.
+	if normalizeKnown && filterEnabledByID(cfg, "base64-blob") {
+		if c, did := collapseBase64Blobs(curr); did {
+			curr = c
+			if matched == "" {
+				matched = "base64-blob"
+			}
+			techniques = append(techniques, "base64-blob")
 		}
 	}
 
@@ -779,6 +1026,7 @@ func CompressTextDetailedWithCommand(text string, command string, cfg RTKConfig)
 		SavedPct:         savedPct,
 		Text:             curr,
 		DetectedCategory: cat,
+		MatchedFilter:    matched,
 		TechniquesUsed:   techniques,
 	}
 }

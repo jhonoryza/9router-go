@@ -32,6 +32,27 @@ func TestSchemaParity(t *testing.T) {
 		}
 		sqliteTables[strings.ToLower(t.name)] = cols
 	}
+	for _, t := range jobRegistryTables {
+		cols := map[string]bool{}
+		for _, c := range t.columns {
+			cols[strings.ToLower(c[0])] = true
+		}
+		sqliteTables[strings.ToLower(t.name)] = cols
+	}
+	for _, t := range teamTables {
+		cols := map[string]bool{}
+		for _, c := range t.columns {
+			cols[strings.ToLower(c[0])] = true
+		}
+		sqliteTables[strings.ToLower(t.name)] = cols
+	}
+	for _, t := range promptTemplateTables {
+		cols := map[string]bool{}
+		for _, c := range t.columns {
+			cols[strings.ToLower(c[0])] = true
+		}
+		sqliteTables[strings.ToLower(t.name)] = cols
+	}
 
 	pgTables := map[string]map[string]bool{}
 	for _, t := range postgresTables {
@@ -40,6 +61,13 @@ func TestSchemaParity(t *testing.T) {
 			cols[strings.ToLower(c.name)] = true
 		}
 		pgTables[strings.ToLower(t.name)] = cols
+	}
+	for _, t := range assessmentTables {
+		cols := map[string]bool{}
+		for _, c := range t.columns {
+			cols[strings.ToLower(c[0])] = true
+		}
+		sqliteTables[strings.ToLower(t.name)] = cols
 	}
 
 	var missing []string

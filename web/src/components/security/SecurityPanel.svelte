@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { api, type GuardrailLog, type GuardrailPolicy, type VaultStatus } from '../../api/client'
+  import { api, type GuardrailLog, type GuardrailPolicy, type GuardrailStats, type LoginLockout, type TotpSetupResponse, type TotpStatus, type VaultStatus } from '../../api/client'
   import Badge from '../../lib/ui/Badge.svelte'
   import Button from '../../lib/ui/Button.svelte'
   import Card from '../../lib/ui/Card.svelte'
@@ -37,9 +37,20 @@
   let vault = $state<VaultStatus | null>(null)
   let policies = $state<GuardrailPolicy[]>([])
   let logs = $state<GuardrailLog[]>([])
+  let lockouts = $state<LoginLockout[]>([])
+  let unlockingIP = $state<string | null>(null)
+  let stats = $state<GuardrailStats | null>(null)
   let isLoading = $state(false)
   let error = $state<string | null>(null)
   let notice = $state<string | null>(null)
+
+  // TOTP second factor (issue #2663). The setup response — secret, otpauth
+  // URL, backup codes — is shown exactly once and never leaves this card.
+  let totp = $state<TotpStatus | null>(null)
+  let totpSetup = $state<TotpSetupResponse | null>(null)
+  let totpEnableCode = $state('')
+  let totpDisableCode = $state('')
+  let isTotpBusy = $state(false)
 
   // Mirrors settings.guardrailsEnabled. Default true: a policy row is an
   // explicit decision, so an unwritten setting must not read as "off".
@@ -76,16 +87,22 @@
     isLoading = true
     error = null
     try {
-      const [vaultRes, logRes, settingsRes] = await Promise.all([
+      const [vaultRes, logRes, settingsRes, lockoutRes, statsRes, totpRes] = await Promise.all([
         api.getVaultStatus(),
         api.getGuardrailLogs(50),
-        api.getSettings()
+        api.getSettings(),
+        api.getLoginLockouts(),
+        api.getGuardrailStats(),
+        api.totpStatus()
       ])
       // Every scope is listed, because a policy scoped to one provider or one
       // key lives under its own scope id and is invisible to a scope-wide read.
       const groups = await Promise.all(SCOPES.map((s) => api.getGuardrailPolicies(s.id)))
       vault = vaultRes
       logs = logRes ?? []
+      lockouts = lockoutRes?.lockouts ?? []
+      stats = statsRes ?? null
+      totp = totpRes
       policies = groups
         .flatMap((group) => group ?? [])
         .sort((a, b) => scopeRank(a.scope) - scopeRank(b.scope) || a.name.localeCompare(b.name))
@@ -123,6 +140,69 @@
     } finally {
       isToggling = false
     }
+  }
+
+  // TOTP second factor: setup is two-step — the pending secret and backup
+  // codes are shown once here, and nothing is enforced until `enable` proves
+  // a code from the authenticator.
+  async function startTotpSetup() {
+    isTotpBusy = true
+    error = null
+    try {
+      const res = await api.totpAction('setup')
+      if (!res.success || !res.setup) {
+        error = res.error || 'Could not start setup'
+        return
+      }
+      totpSetup = res.setup
+      totpEnableCode = ''
+    } finally {
+      isTotpBusy = false
+    }
+  }
+
+  async function confirmTotpEnable() {
+    if (!totpEnableCode.trim() || isTotpBusy) return
+    isTotpBusy = true
+    error = null
+    try {
+      const res = await api.totpAction('enable', totpEnableCode.trim())
+      if (!res.success) {
+        error = res.error || 'Invalid authenticator code'
+        return
+      }
+      totpSetup = null
+      totpEnableCode = ''
+      notice = 'Two-factor authentication is on. Store the backup codes somewhere safe.'
+      await load()
+    } finally {
+      isTotpBusy = false
+    }
+  }
+
+  async function disableTotp() {
+    if (!totpDisableCode.trim() || isTotpBusy) return
+    isTotpBusy = true
+    error = null
+    try {
+      const res = await api.totpAction('disable', totpDisableCode.trim())
+      if (!res.success) {
+        error = res.error || 'Invalid authenticator or backup code'
+        return
+      }
+      totpDisableCode = ''
+      notice = 'Two-factor authentication is off.'
+      await load()
+    } finally {
+      isTotpBusy = false
+    }
+  }
+
+  function discardTotpSetup() {
+    // A discarded setup leaves only the pending secret on the server; nothing
+    // was enforced, so the card returns to its previous state.
+    totpSetup = null
+    totpEnableCode = ''
   }
 
   function openEditor(policy: GuardrailPolicy | null = null) {
@@ -314,6 +394,19 @@
       minute: '2-digit'
     })
   }
+
+  async function unlockLockout(ip: string) {
+    unlockingIP = ip
+    try {
+      await api.unlockLoginLockout(ip)
+      notice = `Login lockout cleared for ${ip}`
+      await load()
+    } catch (err) {
+      error = err instanceof Error ? err.message : String(err)
+    } finally {
+      unlockingIP = null
+    }
+  }
 </script>
 
 <div class="space-y-6">
@@ -418,6 +511,89 @@
       </div>
     </Card>
 
+    <!-- Two-factor authentication (issue #2663) -->
+    <Card title="Two-factor authentication" subtitle="TOTP second factor for dashboard login" padding="md" elev>
+      {#snippet icon()}
+        <KeyRound size={16} />
+      {/snippet}
+      {#snippet action()}
+        {#if totp}
+          <Badge tone={totp.enabled ? 'success' : 'neutral'} dot>
+            {totp.enabled ? 'Enabled' : 'Disabled'}
+          </Badge>
+        {/if}
+      {/snippet}
+
+      <div class="space-y-4">
+        {#if totpSetup}
+          <div class="space-y-3">
+            <p class="text-xs leading-relaxed text-text-muted">
+              Scan the URI with your authenticator app (SHA1, 6 digits, 30 s), then confirm with a
+              6-digit code. Nothing is enforced until you enable it.
+            </p>
+            <div class="space-y-1">
+              <p class="text-xs font-medium text-text-main">Secret</p>
+              <p class="font-code text-xs text-text-main bg-surface-2 rounded-[10px] px-2 py-1.5 break-all select-all">
+                {totpSetup.secret}
+              </p>
+            </div>
+            <div class="space-y-1">
+              <p class="text-xs font-medium text-text-main">otpauth URI</p>
+              <p class="font-code text-xs text-text-muted bg-surface-2 rounded-[10px] px-2 py-1.5 break-all select-all">
+                {totpSetup.otpauthUrl}
+              </p>
+            </div>
+            <div class="space-y-1">
+              <p class="text-xs font-medium text-text-main">Backup codes — shown once</p>
+              <div class="grid grid-cols-2 gap-x-4 gap-y-0.5 font-code text-xs text-text-main bg-surface-2 rounded-[10px] px-2 py-1.5">
+                {#each totpSetup.backupCodes as bc (bc)}
+                  <span>{bc}</span>
+                {/each}
+              </div>
+            </div>
+            <Input
+              id="totp-enable-code"
+              label="Authenticator code"
+              placeholder="6-digit code"
+              bind:value={totpEnableCode}
+            />
+            <div class="flex gap-2">
+              <Button variant="primary" size="sm" disabled={!totpEnableCode.trim() || isTotpBusy} onclick={confirmTotpEnable}>
+                Enable
+              </Button>
+              <Button variant="ghost" size="sm" disabled={isTotpBusy} onclick={discardTotpSetup}>Cancel</Button>
+            </div>
+          </div>
+        {:else if totp?.enabled}
+          <div class="space-y-2 border-t border-border-subtle pt-4">
+            <p class="text-xs text-text-muted">
+              Password login now asks for an authenticator code. Backup codes left: {totp.backupCodesRemaining}.
+            </p>
+            <Input
+              id="totp-disable-code"
+              label="Turn off"
+              type="password"
+              placeholder="6-digit code or backup code"
+              bind:value={totpDisableCode}
+            />
+            <Button variant="danger" size="sm" disabled={!totpDisableCode.trim() || isTotpBusy} onclick={disableTotp}>
+              Disable two-factor
+            </Button>
+          </div>
+        {:else if totp}
+          <p class="text-xs leading-relaxed text-text-muted">
+            Add a second factor to dashboard login. Setup shows a secret for your authenticator
+            app plus 10 single-use backup codes; a wrong code then keeps the session closed.
+          </p>
+          <Button variant="primary" size="sm" disabled={isTotpBusy} onclick={startTotpSetup}>
+            Set up 2FA
+          </Button>
+        {:else}
+          <p class="text-sm text-text-muted">Two-factor status unavailable.</p>
+        {/if}
+      </div>
+    </Card>
+
     <!-- Guardrail enforcement -->
     <Card title="Guardrails" subtitle="Offline detection, no external service" padding="md" elev>
       {#snippet icon()}
@@ -445,6 +621,69 @@
         </p>
       </div>
     </Card>
+  </div>
+
+  <!-- Login lockouts -->
+  <div class="space-y-3">
+    <div class="flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between">
+      <div class="flex items-center gap-2">
+        <AlertTriangle size={16} class="text-text-muted" />
+        <h2 class="text-base font-semibold text-text-main">Login lockouts</h2>
+      </div>
+      <span class="font-code text-xs text-text-subtle">{lockouts.length} locked</span>
+    </div>
+
+    {#if lockouts.length === 0}
+      <div class="rounded-[14px] border border-border-subtle bg-surface px-5 py-8 text-center">
+        <p class="inline-flex items-center gap-2 text-sm text-text-muted">
+          <ShieldCheck size={15} />
+          No active login lockouts.
+        </p>
+      </div>
+    {:else}
+      <div class="overflow-hidden rounded-[14px] border border-border-subtle bg-surface">
+        <table class="w-full text-sm">
+          <thead class="bg-surface-2 text-text-muted">
+            <tr>
+              <th class="px-4 py-2.5 text-left font-medium">IP</th>
+              <th class="px-4 py-2.5 text-left font-medium">Fails</th>
+              <th class="px-4 py-2.5 text-left font-medium">Lock level</th>
+              <th class="px-4 py-2.5 text-left font-medium">Locked until</th>
+              <th class="hidden px-4 py-2.5 text-left font-medium md:table-cell">Last fail</th>
+              <th class="px-4 py-2.5"></th>
+            </tr>
+          </thead>
+          <tbody>
+            {#each lockouts as row (row.ip)}
+              <tr class="border-t border-border-subtle">
+                <td class="px-4 py-3 font-code text-xs text-text-main">{row.ip}</td>
+                <td class="px-4 py-3 text-text-muted">{row.fails}</td>
+                <td class="px-4 py-3">
+                  <Badge tone={row.lockLevel > 1 ? 'danger' : 'warning'} size="sm">{row.lockLevel}</Badge>
+                </td>
+                <td class="whitespace-nowrap px-4 py-3 font-code text-xs text-text-subtle">
+                  {formatWhen(row.lockUntil)}
+                </td>
+                <td class="hidden whitespace-nowrap px-4 py-3 font-code text-xs text-text-subtle md:table-cell">
+                  {formatWhen(row.lastFailAt)}
+                </td>
+                <td class="px-4 py-3 text-right">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    loading={unlockingIP === row.ip}
+                    onclick={() => unlockLockout(row.ip)}
+                    title={`Clear the login lockout for ${row.ip}`}
+                  >
+                    Unlock
+                  </Button>
+                </td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      </div>
+    {/if}
   </div>
 
   <!-- Policies -->
@@ -574,6 +813,15 @@
       </div>
       <span class="font-code text-xs text-text-subtle">Last {logs.length} decisions</span>
     </div>
+
+    {#if stats && Object.keys(stats.totals).length > 0}
+      <div class="flex flex-wrap items-center gap-1.5">
+        {#each Object.entries(stats.totals) as [detector, count] (detector)}
+          <Badge tone="outline" size="sm">{detectorLabel(detector)} · {count}</Badge>
+        {/each}
+        <span class="font-code text-[10px] text-text-subtle">last {stats.days}d</span>
+      </div>
+    {/if}
 
     {#if logs.length === 0}
       <div class="rounded-[14px] border border-border-subtle bg-surface px-5 py-8 text-center">

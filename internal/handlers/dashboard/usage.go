@@ -10,8 +10,25 @@ import (
 	"9router/proxy/internal/handlerutil"
 	"9router/proxy/internal/headerquota"
 	"9router/proxy/internal/log"
+	"9router/proxy/internal/models"
 	"9router/proxy/internal/providers"
 )
+
+// refuseTurnedOffConnection writes the typed refusal for an inactive
+// connection and reports whether it refused.
+//
+// 9router-pro v0.5.109-pro.16 (operator behaviour, not upstream parity): a
+// quota endpoint must never refresh a token or call the provider for a
+// connection the operator switched off. The old paths either spent the
+// upstream call anyway, or answered an empty-quota payload that read as real
+// exhaustion.
+func refuseTurnedOffConnection(w http.ResponseWriter, conn *models.ProviderConnection) bool {
+	if conn == nil || conn.IsActive == 1 {
+		return false
+	}
+	writePlainError(w, http.StatusBadRequest, "Connection is turned off.")
+	return true
+}
 
 // quotaFetchGate paces every live quota read this handler makes (issue #30).
 //
@@ -107,6 +124,14 @@ func (h *DashboardHandler) HandleGetConnectionUsage(w http.ResponseWriter, r *ht
 		handlerutil.WriteJSONError(w, http.StatusNotFound, "connection not found")
 		return
 	}
+	// A turned-off connection is never read against upstream (9router-pro
+	// v0.5.109-pro.16, operator behaviour): the empty-quota answer it used
+	// to fall through to read as real exhaustion, and the token refresh
+	// before it spent an upstream call on an account the operator switched
+	// off. Refuse with a typed error instead.
+	if refuseTurnedOffConnection(w, conn) {
+		return
+	}
 
 	var data map[string]any
 	if conn.Data != "" {
@@ -118,7 +143,7 @@ func (h *DashboardHandler) HandleGetConnectionUsage(w http.ResponseWriter, r *ht
 	// of an upstream request and a 250ms gate slot. Only a fresh, complete
 	// reading qualifies; anything else falls through to the fetcher below.
 	if snap, ok := headerquota.SnapshotFor(connID); ok && snap.Fresh(time.Now().UTC()) {
-		handlerutil.WriteJSON(w, http.StatusOK, headerQuotaResponse(conn.Provider, snap))
+		writeConnectionUsage(w, connID, headerQuotaResponse(conn.Provider, snap))
 		return
 	}
 
@@ -140,6 +165,14 @@ func (h *DashboardHandler) HandleGetConnectionUsage(w http.ResponseWriter, r *ht
 		}
 	}
 
+	readStartedAt := time.Now().UTC()
+	// A MiniMax Code desktop-lease connection stores no token of its own:
+	// borrow the desktop app's sign-in from the broker so the usage fetcher
+	// reads the account's quota instead of refusing the connection (upstream
+	// decolua/9router@201e81fb). The eligibility gate already accepts lease
+	// connections (connections.go); this is the fetch-side half.
+	applyMiniMaxLeaseForUsage(r.Context(), conn.Provider, conn.AuthType, data)
+
 	res, ok := fetchProviderUsage(r.Context(), conn.Provider, data)
 	// Upstream force-refreshes and retries exactly once here
 	// (src/app/api/usage/[connectionId]/route.js): a stored access token can age
@@ -153,14 +186,20 @@ func (h *DashboardHandler) HandleGetConnectionUsage(w http.ResponseWriter, r *ht
 			log.Warn("usage", "forced credential refresh failed", "provider", conn.Provider, "conn", connID, "error", retry.err)
 		} else if retry.refreshed {
 			if retried, retryOK := fetchProviderUsage(r.Context(), conn.Provider, data); retryOK {
-				handlerutil.WriteJSON(w, http.StatusOK, retried.toResponse())
+				h.recoverClaudeUsageLocks(r.Context(), conn, retried)
+				h.releaseRateLimitLocksOnUsage(r.Context(), connID, retried, readStartedAt)
+				h.releaseBillingHoldoutOnUsage(r.Context(), connID, retried, readStartedAt)
+				writeConnectionUsage(w, connID, retried.toResponse())
 				return
 			}
 		}
 	}
 	if ok {
 		h.syncCodexPlanFromUsage(r.Context(), conn, data, res.plan)
-		handlerutil.WriteJSON(w, http.StatusOK, res.toResponse())
+		h.recoverClaudeUsageLocks(r.Context(), conn, res)
+		h.releaseRateLimitLocksOnUsage(r.Context(), connID, res, readStartedAt)
+		h.releaseBillingHoldoutOnUsage(r.Context(), connID, res, readStartedAt)
+		writeConnectionUsage(w, connID, res.toResponse())
 		return
 	}
 
@@ -182,7 +221,9 @@ func (h *DashboardHandler) HandleGetConnectionUsage(w http.ResponseWriter, r *ht
 			defer cancel()
 
 			res := fetchAntigravityDashboardUsage(ctx, accessToken, projectID)
-			handlerutil.WriteJSON(w, http.StatusOK, res.toResponse())
+			h.releaseRateLimitLocksOnUsage(r.Context(), connID, res, readStartedAt)
+			h.releaseBillingHoldoutOnUsage(r.Context(), connID, res, readStartedAt)
+			writeConnectionUsage(w, connID, res.toResponse())
 			return
 		}
 	}
@@ -211,7 +252,7 @@ func (h *DashboardHandler) HandleGetConnectionUsage(w http.ResponseWriter, r *ht
 		}
 	}
 
-	handlerutil.WriteJSON(w, http.StatusOK, map[string]any{
+	writeConnectionUsage(w, connID, map[string]any{
 		"plan":   conn.Provider,
 		"quotas": respQuotas,
 	})
@@ -231,6 +272,7 @@ func (h *DashboardHandler) HandleGetUsageProviders(w http.ResponseWriter, r *htt
 		Name string `json:"name"`
 	}
 	var list []ProviderItem
+	activeKeys := make(map[string]int)
 	for _, c := range conns {
 		if c.Provider != "" && !seen[c.Provider] {
 			canonical := providers.ResolveAlias(c.Provider)
@@ -243,8 +285,24 @@ func (h *DashboardHandler) HandleGetUsageProviders(w http.ResponseWriter, r *htt
 				Name: c.Provider,
 			})
 		}
+		if c.IsActive == 1 && seen[c.Provider] {
+			activeKeys[c.Provider]++
+		}
 	}
-	handlerutil.WriteJSON(w, http.StatusOK, map[string]any{
-		"providers": list,
-	})
+	resp := map[string]any{"providers": list}
+	// Additive aggregate (9router-pro v0.5.109-pro.19, opt83): the provider
+	// holding the most active keys, with the count. Ties go to the first
+	// provider in the list, so the answer is deterministic, and an install
+	// with no active keys omits the field entirely — the response is then
+	// byte-identical to what this endpoint returned before.
+	top, topCount := "", 0
+	for _, item := range list {
+		if n := activeKeys[item.ID]; n > topCount {
+			top, topCount = item.ID, n
+		}
+	}
+	if top != "" {
+		resp["mostKeysProvider"] = map[string]any{"provider": top, "activeKeys": topCount}
+	}
+	handlerutil.WriteJSON(w, http.StatusOK, resp)
 }

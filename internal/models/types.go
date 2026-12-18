@@ -35,6 +35,18 @@ type ProviderConnection struct {
 	ConsecutiveUseCount *int    `json:"consecutiveUseCount,omitempty"`
 	CreatedAt           string  `json:"createdAt"`
 	UpdatedAt           string  `json:"updatedAt"`
+
+	// Credential expiration registry (issue #2679). expiresAt is the tracked
+	// expiry date (RFC3339) or unset when nothing is tracked — the unknown
+	// status, never a faked date. AlertDays is how far ahead the summary
+	// flags the row (the column defaults to 7; nil reads as the default).
+	// LastChecked is the last verification stamp (a probe run or the write
+	// that changed expiry state), Note is operator-facing free text.
+	ExpiresAt   *string `json:"expiresAt,omitempty"`
+	ExpiryType  string  `json:"expiryType,omitempty"`
+	AlertDays   *int    `json:"alertDays,omitempty"`
+	LastChecked *string `json:"lastChecked,omitempty"`
+	Note        *string `json:"note,omitempty"`
 }
 
 // ProviderNode represents a deployment node / executor config.
@@ -217,6 +229,9 @@ type APIKey struct {
 	LastUsedAt *string `json:"lastUsedAt,omitempty"`
 	UsedCount  *int    `json:"usedCount,omitempty"`
 	Metadata   *string `json:"metadata,omitempty"`
+	// Operator-facing free-text note on a key (issue #2318): whose key it is,
+	// what consumes it. Echoed in /api/keys, never reaches the wire.
+	Note *string `json:"note,omitempty"`
 	// F-3 Plans: id of the reusable policy template this key inherits from.
 	// Empty means no plan; plan values are defaults the key can override.
 	PlanID *string `json:"planId,omitempty"`
@@ -231,6 +246,10 @@ type APIKey struct {
 	BudgetPeriod string `json:"budgetPeriod,omitempty"`
 	AlertPct     int    `json:"alertPct,omitempty"`
 	HardCutoff   bool   `json:"hardCutoff,omitempty"`
+	// #2716 Tag-based spend budgets: the tag every request on this key
+	// inherits when the request names none of its own (LiteLLM's virtual-key
+	// tags). Empty means no inheritance; the tag budget gate reads it.
+	DefaultTag string `json:"defaultTag,omitempty"`
 }
 
 // Combo represents a multi-model routing combinated alias.
@@ -239,7 +258,7 @@ type Combo struct {
 	Name      string  `json:"name"`
 	Kind      *string `json:"kind,omitempty"`
 	Models    string  `json:"models"`   // JSON string representing model selection details
-	Strategy  string  `json:"strategy"` // routing strategy: "fallback", "round-robin", "sticky", "capacity", "fusion", "smart", "cascade", "lkgp", "least-used", "random", "strict-random"
+	Strategy  string  `json:"strategy"` // routing strategy: "fallback", "round-robin", "sticky", "capacity", "fusion", "smart", "cascade", "lkgp", "least-used", "usage-based", "random", "strict-random"
 	CreatedAt string  `json:"createdAt"`
 	UpdatedAt string  `json:"updatedAt"`
 	// MatchRules is the raw JSON of the combo's smart rules. Empty means the

@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"9router/proxy/internal/budget"
 	"9router/proxy/internal/handlerutil"
@@ -37,6 +38,29 @@ const budgetSpendQuery = `SELECT
 FROM usageHistory
 WHERE (clientKey = ? OR apiKey = ? OR apiKey = ?)`
 
+// budgetTagSpendQuery is the tag dimension of the same sum: the identical
+// attribution predicate, narrowed to the rows that name the tag in the
+// comma-joined normalized tags column. instr matches the exact ,tag, member
+// with no wildcard semantics, so a tag spelling containing % or _ still
+// measures itself and nothing else.
+const budgetTagSpendQuery = `SELECT
+  COALESCE(SUM(CAST(ROUND(COALESCE(cost, 0.0) * 1000000) AS INTEGER)), 0),
+  COALESCE(SUM(COALESCE(promptTokens,0) + COALESCE(completionTokens,0)), 0)
+FROM usageHistory
+WHERE (clientKey = ? OR apiKey = ? OR apiKey = ?)
+  AND instr(',' || COALESCE(tags, '') || ',', ',' || ? || ',') > 0`
+
+// providerBudgetSpendQuery sums cost and tokens for one provider node inside a
+// window (issue #2689). The predicate is one equality on usageHistory.provider,
+// which holds the providerNodes id the request resolved to — the same covering
+// read idx_uh_prov_tok serves for the lifetime token quota, and the same
+// cost-to-micros fold the key reader above performs.
+const providerBudgetSpendQuery = `SELECT
+  COALESCE(SUM(CAST(ROUND(COALESCE(cost, 0.0) * 1000000) AS INTEGER)), 0),
+  COALESCE(SUM(COALESCE(promptTokens,0) + COALESCE(completionTokens,0)), 0)
+FROM usageHistory
+WHERE provider = ?`
+
 // SpendForKeySince returns the key's cost and token spend since the given
 // timestamp floor. An empty since reads the whole ledger.
 //
@@ -55,6 +79,52 @@ func (r *Repo) SpendForKeySince(ctx context.Context, rawKey, since string) (budg
 	var s budget.Spend
 	if err := r.db.QueryRowContext(ctx, query, args...).Scan(&s.Micros, &s.Tokens); err != nil {
 		return budget.Spend{}, fmt.Errorf("budget spend for key: %w", err)
+	}
+	return s, nil
+}
+
+// SpendForProviderSince returns the node's cost and token spend since the
+// given timestamp floor. An empty since reads the whole ledger.
+//
+// A node with no history is zero spend, not an error — that is a fresh node.
+// There is no OR across spellings here, unlike the key reader: a node has
+// exactly one name on the wire side of this gateway.
+func (r *Repo) SpendForProviderSince(ctx context.Context, provider, since string) (budget.Spend, error) {
+	if r == nil || r.db == nil || provider == "" {
+		return budget.Spend{}, nil
+	}
+	query := providerBudgetSpendQuery
+	args := []any{provider}
+	if since != "" {
+		query += ` AND timestamp >= ?`
+		args = append(args, since)
+	}
+	var s budget.Spend
+	if err := r.db.QueryRowContext(ctx, query, args...).Scan(&s.Micros, &s.Tokens); err != nil {
+		return budget.Spend{}, fmt.Errorf("budget spend for provider %s: %w", provider, err)
+	}
+	return s, nil
+}
+
+// SpendForKeyTagSince returns the key's cost and token spend for one tag
+// since the given timestamp floor (#2716). The query tag is normalized the
+// way the routing-tags parser normalizes the column's members, so an
+// operator-spelled casing cannot silently measure a different tag. An empty
+// tag measures nothing instead of matching every row.
+func (r *Repo) SpendForKeyTagSince(ctx context.Context, rawKey, tag, since string) (budget.Spend, error) {
+	if r == nil || r.db == nil || rawKey == "" || tag == "" {
+		return budget.Spend{}, nil
+	}
+	masked := handlerutil.MaskAPIKey(rawKey)
+	query := budgetTagSpendQuery
+	args := []any{masked, rawKey, masked, strings.ToLower(strings.TrimSpace(tag))}
+	if since != "" {
+		query += ` AND timestamp >= ?`
+		args = append(args, since)
+	}
+	var s budget.Spend
+	if err := r.db.QueryRowContext(ctx, query, args...).Scan(&s.Micros, &s.Tokens); err != nil {
+		return budget.Spend{}, fmt.Errorf("budget spend for key tag: %w", err)
 	}
 	return s, nil
 }

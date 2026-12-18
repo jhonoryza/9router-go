@@ -19,6 +19,29 @@ import (
 	"9router/proxy/internal/translator"
 )
 
+// forwardUpstream sends one request to the upstream provider, on the Claude
+// Code wire when this request rides it and on the shared transport otherwise.
+// Both answer with the same response and error shapes, so every caller below
+// reads them identically.
+func forwardUpstream(ctx context.Context, httpClient *http.Client, cfg *providers.ProviderConfig, provider, apiKey string, body []byte, isStream bool) (*http.Response, error) {
+	if claudeCodeWireEngaged(ctx, provider, cfg) {
+		return executor.ClaudeCodeWireForward(ctx, httpClient, cfg, apiKey, body, isStream)
+	}
+	return internalproxy.ForwardOpenAI(ctx, httpClient, cfg, apiKey, body, isStream)
+}
+
+// wireModelFromBody reads the resolved model the wire body carries — the id
+// the usageHistory row will name. An unparseable body prices nothing.
+func wireModelFromBody(body []byte) string {
+	var m struct {
+		Model string `json:"model"`
+	}
+	if json.Unmarshal(body, &m) != nil {
+		return ""
+	}
+	return m.Model
+}
+
 // forwardRequest sends the request to the upstream provider and streams/pipes the response.
 // upstreamClaude marks an upstream that answers in Claude Messages format (an
 // anthropic-compatible node, minimax-code); clientClaude marks a client whose
@@ -60,6 +83,15 @@ func (h *ChatHandler) forwardRequest(
 			body = sanitized
 		}
 	}
+	// The response write-back prices the turn with the same pair the ledger
+	// will: the body's model is the resolved id the usageHistory row names.
+	// The bytes.Contains gate keeps the decode off content chunks that cannot
+	// carry a model field.
+	if bytes.Contains(body, []byte(`"model"`)) {
+		if wireModel := wireModelFromBody(body); wireModel != "" {
+			ctx = translator.WithPricingSeed(ctx, provider, wireModel)
+		}
+	}
 	// Strict pattern validation: strip regex lookarounds and malformed patterns
 	// that OpenAI, DeepSeek, and strict JSON Schema validators reject with HTTP 400.
 	var bodyMap map[string]any
@@ -95,12 +127,12 @@ func (h *ChatHandler) forwardRequest(
 			Body:       []byte(`{"error":{"message":"provider temporarily unavailable","type":"server_error"}}`),
 		}
 	}
-	resp, err := internalproxy.ForwardOpenAI(ctx, httpClient, cfg, apiKey, body, isStream)
+	resp, err := forwardUpstream(ctx, httpClient, cfg, provider, apiKey, body, isStream) //nolint:bodyclose
 	if err != nil {
 		var upstreamErr *upstreamError
 		if errors.As(err, &upstreamErr) {
 			if rewritten, ok := executor.DowngradeRejectedToolChoice(body, upstreamErr.StatusCode, upstreamErr.Body); ok {
-				resp, err = internalproxy.ForwardOpenAI(ctx, httpClient, cfg, apiKey, rewritten, isStream) //nolint:bodyclose
+				resp, err = forwardUpstream(ctx, httpClient, cfg, provider, apiKey, rewritten, isStream) //nolint:bodyclose
 			}
 		}
 	}
@@ -163,9 +195,23 @@ func (h *ChatHandler) forwardRequest(
 		return h.handleStreamResponse(ctx, w, stallReader, translateResponse, start, metrics)
 	}
 	if upstreamClaude && !clientClaude {
-		return h.handleClaudeUpstreamJSON(ctx, w, resp.Body, metrics)
+		return h.handleClaudeUpstreamJSON(ctx, w, bufferedNonStreamBody(ctx, cfg, resp, &bodyCloser), metrics)
 	}
-	return h.handleJSONResponse(ctx, w, resp.Body, translateResponse, metrics)
+	return h.handleJSONResponse(ctx, w, bufferedNonStreamBody(ctx, cfg, resp, &bodyCloser), translateResponse, metrics)
+}
+
+// bufferedNonStreamBody wraps a non-streaming upstream body in the same stall
+// watchdog the streaming branch arms when the upstream forced an event stream
+// onto the request: buffering that stream into a JSON reply must abort and
+// surface 502 when it stalls (#2322), not hang the client. A body that is not
+// an event stream is one document and needs no watchdog.
+func bufferedNonStreamBody(ctx context.Context, cfg *providers.ProviderConfig, resp *http.Response, bodyCloser *io.Closer) io.Reader {
+	if !strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+		return resp.Body
+	}
+	stall := internalproxy.NewStallReaderWithContext(ctx, resp.Body, cfg.ResolveStallTimeout(internalproxy.ResolveDefaultStallTimeout()), "upstream-nonstream")
+	*bodyCloser = stall
+	return stall
 }
 
 // handleClaudeUpstreamJSON serves a non-streaming Claude Messages response to a
@@ -176,6 +222,12 @@ func (h *ChatHandler) forwardRequest(
 func (h *ChatHandler) handleClaudeUpstreamJSON(ctx context.Context, w http.ResponseWriter, upstream io.Reader, metrics *streamMetrics) error {
 	body, err := io.ReadAll(io.LimitReader(upstream, constants.MaxUpstreamBodyBytes))
 	if err != nil {
+		// The watchdog aborted a stalled upstream mid-body (#2322): report
+		// 502 so combo fallback rotates instead of surfacing an opaque
+		// transport error.
+		if errors.Is(err, internalproxy.ErrStreamStall) {
+			return internalproxy.UpstreamFailure(http.StatusBadGateway, internalproxy.StalledWhileBuffering)
+		}
 		return fmt.Errorf("read upstream response body: %w", err)
 	}
 	if internalproxy.LooksLikeSSE(body) {

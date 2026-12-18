@@ -48,6 +48,14 @@ func (h *ChatHandler) HandleMessages(w http.ResponseWriter, r *http.Request) {
 	// parsed and stripped before translation so the client-only field never
 	// rides the translated body upstream.
 	prefs, body := takeProviderPreferences(body)
+	// Opt-in prompt templates (issue #2706), same seam as the chat lane: the
+	// expansion runs before translation so a template:// string content never
+	// reaches an upstream.
+	expanded, ok := h.expandChatTemplatesOr400(w, body)
+	if !ok {
+		return
+	}
+	body = expanded
 
 	// A "(level)" suffix is a request override, not part of the model id: it
 	// comes off the name before the name is resolved against the aliases and
@@ -75,6 +83,27 @@ func (h *ChatHandler) HandleMessages(w http.ResponseWriter, r *http.Request) {
 	r = r.WithContext(translator.WithClientFormat(r.Context(), translator.ClientFormatClaude))
 	if !h.enforceModelAccess(w, r, modelName) {
 		return
+	}
+	// A Claude Code compaction turn may name a separate compact model. Both
+	// models face the access gate before any dispatch: the request's own
+	// model passed above, its override here, so a restricted key cannot
+	// reach a model through the compaction lane it may not call directly.
+	// The header is private to the gateway, including on normal turns, so it
+	// comes off the request before anything downstream can read it. The
+	// outbound request builds its headers from the provider config and the
+	// context, never from this map, so the strip is the only guard needed.
+	compactModel := claudeCompactModel(r)
+	r.Header.Del(claudeCompactHeader)
+	if compactModel != "" {
+		if !h.enforceModelAccess(w, r, compactModel) {
+			return
+		}
+		// The context marker is the client's annotation of its own request,
+		// not part of the compact model's id (upstream strips it there too).
+		compactModel = stripModelContextMarker(compactModel)
+		log.Info("chat", "claude compaction turn routed to the compact model", "requested", reqBody.Model, "compact", compactModel)
+		modelName = compactModel
+		reqBody.Model = compactModel
 	}
 
 	// Pre-filter on raw body bytes: only decode/inspect conversation history
@@ -127,7 +156,7 @@ func (h *ChatHandler) HandleMessages(w http.ResponseWriter, r *http.Request) {
 	}
 	if claudeNative {
 		translateResponse = false
-		body = translator.SanitizeClaudePassthrough(body, translator.ClaudeIntentionalPrefill(body))
+		body = translator.SanitizeClaudePassthroughFor(body, translator.ClaudeIntentionalPrefill(body), modelInfo.Provider, modelInfo.Model)
 		if providerCfg != nil && providerCfg.RequireClaudeToolType {
 			body = translator.DefaultClaudeToolType(body)
 		}
@@ -179,16 +208,30 @@ func (h *ChatHandler) HandleMessages(w http.ResponseWriter, r *http.Request) {
 	// Same end-to-end bound as the Chat Completions path.
 	ctx, cancelDeadline := WithTotalRequestDeadline(ctx, h.totalRequestTimeout(ctx))
 	defer cancelDeadline()
+	// Exclusive-lease headers: the owner identity and the generation fence
+	// ride the request, and the lease it claims is released when the request
+	// ends (spec: src/lib/exclusiveLeaseIsolation.ts).
+	ctx, leaseErr := withExclusiveLeaseRequest(ctx, r, requestKey(r))
+	if leaseErr != nil {
+		writeLeaseRefusal(w, leaseErr)
+		return
+	}
+	defer releaseExclusiveLeaseFromContext(ctx)
 	// A Messages client's own beta flags have to reach the upstream: the
 	// registry list is the gateway's choice of betas, not the caller's. Without
 	// this the Chat Completions handler carried them and this one dropped them,
 	// so a Claude Code feature behind a beta it asked for was still refused.
 	ctx = handlerutil.WithClientAnthropicBeta(ctx, r.Header.Get("anthropic-beta"))
+	// The Claude OAuth fingerprint reads the caller's UA/X-App/beta and, for a
+	// native Claude Code client, its per-request ids.
+	ctx = handlerutil.WithClientFingerprintHeaders(ctx, r.Header)
 	// X-9Router-Token-Saver: off|0|false|bypass opts the whole request out of
 	// every token saver; the flag travels on ctx to applyTokenSavers.
 	if isTokenSaverBypassValue(r.Header.Get("X-9Router-Token-Saver")) {
 		ctx = WithTokenSaverBypass(ctx)
 	}
+	// Same per-request log-omission headers as the chat lane (#2691).
+	ctx = withLogOmission(ctx, r)
 	ctx = withProviderLimitState(ctx)
 	ctx = handlerutil.WithClientAnthropicVersion(ctx, r.Header.Get("anthropic-version"))
 	ctx = translator.WithRequestedModel(ctx, stripModelContextMarker(modelName))
@@ -203,6 +246,14 @@ func (h *ChatHandler) HandleMessages(w http.ResponseWriter, r *http.Request) {
 	// The parsed provider preferences ride ctx so the combo fallback loop
 	// can reapply the client's order after the operator's strategy ranked.
 	ctx = withProviderPreferences(ctx, prefs)
+	// Request-level routing tags (issue #2677): metadata.tags narrows the
+	// connection pool; they ride ctx like the provider steer.
+	ctx = withRoutingTags(ctx, resolveRequestRoutingTags(body))
+	// Tag-based spend budgets (#2716): a tag whose ceiling is spent refuses
+	// here, before any dispatch.
+	if h.enforceTagBudget(w, r, ctx) {
+		return
+	}
 	// Body-size input estimate for streams whose upstream ignores
 	// include_usage: the translator falls back to it in the terminal usage
 	// block so the client's meter still moves. Inline base64 media makes the

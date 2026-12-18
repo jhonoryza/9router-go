@@ -104,7 +104,19 @@ func ensureSchemaSQLite(db *sql.DB) error {
 	if err := EnsureLedgerTables(db); err != nil {
 		return err
 	}
+	if err := EnsureTeamTables(db); err != nil {
+		return err
+	}
 	if err := EnsureThoughtSignatureTables(db); err != nil {
+		return err
+	}
+	if err := EnsureJobRegistryTables(db); err != nil {
+		return err
+	}
+	if err := EnsurePromptTemplateTables(db); err != nil {
+		return err
+	}
+	if err := EnsureAssessmentTables(db); err != nil {
 		return err
 	}
 	if err := EnsureAdditiveColumns(db); err != nil {
@@ -202,6 +214,55 @@ func EnsureKeiRouterTables(db *sql.DB) error {
 	return nil
 }
 
+// EnsureJobRegistryTables creates the Go-only tables backing the background
+// job registry (issue #2708). Exported for the same reason as
+// EnsureKeiRouterTables: a test fixture that builds only the upstream core
+// schema still gets the shape the runtime queries.
+func EnsureJobRegistryTables(db *sql.DB) error {
+	if db == nil {
+		return fmt.Errorf("job registry tables: nil db")
+	}
+	for _, t := range jobRegistryTables {
+		if err := ensureTable(db, t); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// EnsureAssessmentTables creates the Go-only table backing the connection
+// assessment engine (issue #2683). Exported for the same reason as
+// EnsureJobRegistryTables: a test fixture that builds only the upstream core
+// schema still gets the shape the runtime queries.
+func EnsureAssessmentTables(db *sql.DB) error {
+	if db == nil {
+		return fmt.Errorf("assessment tables: nil db")
+	}
+	for _, t := range assessmentTables {
+		if err := ensureTable(db, t); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// EnsureTeamTables creates the Go-only tables backing the teams feature
+// (issue #2676). Exported for the same reason as EnsureKeiRouterTables: a
+// test fixture that builds only the upstream core schema still gets the
+// shape the runtime queries.
+func EnsureTeamTables(db *sql.DB) error {
+	if db == nil {
+		return fmt.Errorf("team tables: nil db")
+	}
+	for _, t := range teamTables {
+		if err := ensureTable(db, t); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ensureTable is the SQLite + PG table-shape applier.
 func ensureTable(db *sql.DB, t tableDef) error {
 	defs := make([]string, 0, len(t.columns)+1)
 	for _, c := range t.columns {

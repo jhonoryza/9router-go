@@ -102,6 +102,21 @@ func (h *ChatHandler) borrowZenKeyForGo(ctx context.Context, model string) (conn
 	return "", "", "", "", fmt.Errorf("no active opencode-zen connection with an API key")
 }
 
+// attachProviderRetryPolicy lifts the provider's configured retry policy
+// (issue #2685) onto ctx, the same ride the seat budget takes from settings
+// to the send call. A provider without a policy leaves ctx untouched.
+func attachProviderRetryPolicy(ctx context.Context, ov db.ProviderOverrides) context.Context {
+	if ov.RetryPolicy == nil {
+		return ctx
+	}
+	return internalproxy.WithRetryPolicy(ctx, internalproxy.RetryPolicyOverride{
+		Attempts: ov.RetryPolicy.Attempts,
+		Delay:    time.Duration(ov.RetryPolicy.DelayMs) * time.Millisecond,
+		Backoff:  ov.RetryPolicy.Backoff,
+		Jitter:   ov.RetryPolicy.Jitter,
+	})
+}
+
 // handleAccountFallback attempts to forward a request with automatic account fallback.
 func (h *ChatHandler) handleAccountFallback(
 	ctx context.Context,
@@ -117,6 +132,9 @@ func (h *ChatHandler) handleAccountFallback(
 	if FallbackAttemptRecorderFrom(ctx) == nil {
 		ctx = WithFallbackAttemptRecorder(ctx, NewFallbackAttemptRecorder())
 	}
+	// A direct dispatch is its own routing decision: record the target beside
+	// the request so the explain API can answer for non-combo traffic too.
+	recordDirectRouteDecision(ctx, provider, model)
 	// Per-model admission moved into tryForwardWithConnection, which every
 	// dispatch path (this one, the combo loops, fusion) calls: one choke
 	// point instead of one per path.
@@ -265,8 +283,11 @@ func (h *ChatHandler) handleAccountFallback(
 	if settings := h.settingsForRequest(ctx); settings != nil {
 		seatBudgetMs = settings.SeatAttemptBudgetMs
 		if settings.ProviderOverrides != nil {
-			if ov, ok := settings.ProviderOverrides[provider]; ok && ov.SeatBudgetMs > 0 {
-				seatBudgetMs = ov.SeatBudgetMs
+			if ov, ok := settings.ProviderOverrides[provider]; ok {
+				if ov.SeatBudgetMs > 0 {
+					seatBudgetMs = ov.SeatBudgetMs
+				}
+				ctx = attachProviderRetryPolicy(ctx, ov)
 			}
 		}
 	}
@@ -457,6 +478,14 @@ func (h *ChatHandler) handleAccountFallback(
 				excludeIDs = append(excludeIDs, connObj.ID)
 				continue
 			}
+			// A per-model breaker refusal applies to every account of this
+			// (provider, model) pair: stop rotating immediately instead of
+			// hitting the same open breaker on every sibling connection.
+			if isModelBreakerRefusal(ue) {
+				log.Warn("fallback", "model breaker open, stopping account rotation",
+					"conn", connObj.ID, "provider", provider, "model", model)
+				break
+			}
 			// A local queue refusal is not an upstream verdict: the account never
 			// saw the request, so cooling it would park a healthy connection
 			// because our own admission queue was busy.
@@ -468,12 +497,36 @@ func (h *ChatHandler) handleAccountFallback(
 			}
 			// Extract error text from upstream body for classification
 			errorText := extractErrorText(ue.Body)
+			// A Claude failure is classified against the unified rate-limit
+			// windows before the generic rules: a transport reset or a
+			// model-level 429 belongs to this request, so the connection is
+			// excluded for the rest of the pass and no lock or cooldown is
+			// written (upstream classifyClaudeError, decolua/9router 85e9243f).
+			if provider == "claude" {
+				if claudeErr := classifyClaudeError(ue.StatusCode, errorText, ue.Header); claudeErr != nil {
+					if claudeErr.RequestScoped {
+						log.Warn("fallback", "request-scoped claude failure, not locking the account",
+							"conn", connObj.ID, "provider", provider, "model", model,
+							"status", ue.StatusCode, "scope", claudeErr.ErrorScope)
+						excludeIDs = append(excludeIDs, connObj.ID)
+						continue
+					}
+				}
+			}
 			// Get current backoff level from this connection
 			currentBackoffLevel := h.Repo.GetConnectionBackoffLevel(ctx, connObj.ID)
 			// Classify error to get dynamic cooldown; provider-scoped rules
 			// key off the canonical provider the request routed to.
 			classification := providers.ClassifyErrorForProvider(ue.StatusCode, errorText, currentBackoffLevel, provider, ue.Body)
 			cooldownSec := retryableCooldownSec(ue.StatusCode, time.Duration(classification.CooldownMs)*time.Millisecond, ue, provider)
+			// Anthropic's unified 5h/7d windows carry an exact reset: the
+			// generic 30-minute cap would park a healthy account long past
+			// the window it lost.
+			if provider == "claude" && (ue.StatusCode == http.StatusTooManyRequests || ue.StatusCode == http.StatusBadGateway) {
+				if claudeErr := classifyClaudeError(ue.StatusCode, errorText, ue.Header); claudeErr != nil && claudeErr.CooldownMs > 0 {
+					cooldownSec = ceilSeconds(time.Duration(claudeErr.CooldownMs) * time.Millisecond)
+				}
+			}
 			errMsg := errorText
 			if errMsg == "" {
 				errMsg = fmt.Sprintf("%d upstream error", ue.StatusCode)
@@ -579,7 +632,7 @@ func isProxyEgressRefusal(err error) bool {
 // failed — but it never cools an account, since the next account may be the
 // one that proves the provider itself is down.
 func failoverWithoutPark(ctx context.Context, w http.ResponseWriter, err error) bool {
-	if err == nil || writerCommitted(w) || isClientCanceled(ctx, err) || isGuardrailBlock(err) {
+	if err == nil || writerCommitted(w) || isClientCanceled(ctx, err) || isGuardrailBlock(err) || isHookRejection(err) {
 		return false
 	}
 	if isRequestDeadline(ctx) && errors.Is(ctx.Err(), context.DeadlineExceeded) {

@@ -110,6 +110,13 @@ func GetCapabilitiesForModel(provider, model string) Capabilities {
 	// model is declared on. It must not inherit the /alpha/generate block below,
 	// whose single-lane assumptions (1M window for everything, the CLI thinking
 	// writer) are exactly what this provider exists to correct.
+	if isCommandCodeGoProvider(provider) {
+		res := commandCodeGoCapabilities(model)
+		capsCacheMu.Lock()
+		capsCache[key] = res
+		capsCacheMu.Unlock()
+		return res
+	}
 	if isCommandCodeGoatProvider(provider) {
 		res := commandCodeGoatCapabilities(model)
 		capsCacheMu.Lock()
@@ -212,8 +219,7 @@ func GetCapabilitiesForModel(provider, model string) Capabilities {
 	// node never has (no registry entry, no alias), so the reported case —
 	// studio/gemini-3.8-flash-tts on an operator-defined node — is reachable
 	// by name only. The same gap hits a builtin that carries a TTS id without
-	// declaring its kind (vertex, ag) and the eight mimo pairs on
-	// xiaomi-tokenplan / xmtp.
+	// declaring its kind (vertex, ag).
 	//
 	// The kind check is kept as a fallback for a classified id whose name
 	// carries no signal at all. Removing it breaks no test today, so it is

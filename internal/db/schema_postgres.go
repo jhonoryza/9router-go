@@ -41,6 +41,9 @@ var postgresAdditiveColumns = []pgAdditiveColumn{
 	{"apiKeys", "lastUsedAt", "TEXT DEFAULT ''"},
 	{"apiKeys", "usedCount", "INTEGER DEFAULT 0"},
 	{"apiKeys", "metadata", "TEXT DEFAULT ''"},
+	// Operator-facing free-text note on a key (issue #2318); mirrors SQLite's
+	// goOnlyColumns entry.
+	{"apiKeys", "note", "TEXT DEFAULT ''"},
 	// Combo system prompts: SQLite's goOnlyColumns has these but the PG
 	// mirror omitted them, so db import failed with "column customprompt
 	// of relation combos does not exist".
@@ -59,8 +62,34 @@ var postgresAdditiveColumns = []pgAdditiveColumn{
 	{"providerNodes", "concurrencyLimit", "INTEGER DEFAULT 0"},
 	{"providerNodes", "tokenQuota", "INTEGER DEFAULT 0"},
 	{"providerNodes", "queueTimeoutMs", "INTEGER DEFAULT 0"},
+	// Per-provider upstream wait bound (issue #2686); mirrors SQLite's
+	// goOnlyColumns entry.
+	{"providerNodes", "upstreamTimeoutMs", "INTEGER DEFAULT 0"},
 	{"providerNodes", "quotaResetId", "INTEGER DEFAULT 0"},
 	{"providerNodes", "contractExpiresAt", "TEXT DEFAULT ''"},
+	// Per-provider spend budget (issue #2689); mirrors SQLite's goOnlyColumns.
+	{"providerNodes", "costLimitMicros", "INTEGER DEFAULT 0"},
+	{"providerNodes", "costPeriod", "TEXT DEFAULT ''"},
+	{"providerNodes", "costAlertPct", "INTEGER DEFAULT 0"},
+	{"providerNodes", "costHardCutoff", "INTEGER DEFAULT 0"},
+	// Combos custom system prompt: mirrors SQLite's goOnlyColumns entry. Its
+	// absence failed every CreateCombo/UpdateCombo on PG with "column
+	// customprompt of relation combos does not exist" (caught by
+	// TestAdditiveColumnParityBetweenEngines).
+	{"combos", "customPrompt", "TEXT DEFAULT ''"},
+	// Per-combo fallback trigger status codes (issue #2690); mirrors SQLite's
+	// goOnlyColumns entry.
+	{"combos", "fallbackStatusCodes", "TEXT DEFAULT ''"},
+	// Credential expiration registry on a connection (issue #2679); mirrors
+	// SQLite's goOnlyColumns entries.
+	{"providerConnections", "expiresAt", "TEXT DEFAULT ''"},
+	{"providerConnections", "expiryType", "TEXT DEFAULT ''"},
+	{"providerConnections", "alertDays", "INTEGER DEFAULT 7"},
+	{"providerConnections", "lastChecked", "TEXT DEFAULT ''"},
+	{"providerConnections", "note", "TEXT DEFAULT ''"},
+	// #2716 Tag-based spend budgets; mirrors SQLite's goOnlyColumns entries.
+	{"usageHistory", "tags", "TEXT DEFAULT ''"},
+	{"apiKeys", "defaultTag", "TEXT DEFAULT ''"},
 }
 
 type pgColumn struct {
