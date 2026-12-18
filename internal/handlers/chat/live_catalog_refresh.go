@@ -132,6 +132,10 @@ func (h *ChatHandler) fetchAndStoreLiveCatalog(ctx context.Context, conn *models
 
 	cacheKey := liveCatalogKey(providerID, conn, connData)
 	liveCatalogStoreModels(cacheKey, discovered)
+	// Upstream publishes formats/token limits from live discovery at store
+	// time; keep that under the cache-only divergence too.
+	publishLiveModelFormats(providerID, discovered)
+	publishLiveTokenLimits(providerID, discovered)
 	h.persistLiveCatalog(conn.ID, discovered)
 	return discovered
 }
