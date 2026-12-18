@@ -53,7 +53,6 @@ func hasLiveCatalogResolver(providerID string) bool {
 	return providers.ModelsListURL(providerID) != "" || providerHasModelsFetcher(providerID)
 }
 
-
 // RefreshLiveCatalogs fetches the live catalog for every active connection of
 // the given provider ("" = every provider that has a resolver), persists each
 // result to KV, and refreshes the in-memory cache. It returns the counts the
@@ -292,21 +291,3 @@ var errLiveCatalogUnavailable = &liveCatalogError{"live catalog unavailable"}
 type liveCatalogError struct{ msg string }
 
 func (e *liveCatalogError) Error() string { return e.msg }
-
-// resolveLiveCatalogForLookup is the request-path entry point: memory cache
-// first, then the persisted KV copy. It NEVER fetches.
-func (h *ChatHandler) resolveLiveCatalogForLookup(conn *models.ProviderConnection, connData *shared.ConnectionData, providerID string) []LiveModel {
-	if conn == nil || connData == nil {
-		return nil
-	}
-	cacheKey := liveCatalogKey(providerID, conn, connData)
-	if cached, ok := liveCatalogCached(cacheKey); ok {
-		return cached
-	}
-	persisted := h.loadPersistedLiveCatalog(conn.ID)
-	if len(persisted) == 0 {
-		return nil
-	}
-	liveCatalogStoreModels(cacheKey, persisted)
-	return persisted
-}
