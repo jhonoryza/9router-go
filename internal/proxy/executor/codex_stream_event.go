@@ -16,7 +16,7 @@ type CodexStreamState struct {
 	CurrentEvent      string
 	OutputLength      int
 	ToolCallCount     int
-	Completed         bool   // response.completed seen — finish chunk already emitted
+	Completed         bool   // response.completed or response.incomplete seen — finish chunk already emitted
 	UpstreamErr       []byte // raw upstream {"type":"error",...} event, if any
 	CurrentToolCallID string
 	ToolCallIdx       map[string]int
@@ -32,7 +32,7 @@ type CodexStreamState struct {
 // Responses output indexes include non-tool items (e.g. reasoning), so they
 // must be mapped to chat tool indexes rather than used directly.
 func (state *CodexStreamState) toolIndexForOutput(event map[string]any) (int, bool) {
-	outputIndex, ok := event["output_index"].(float64)
+	outputIndex, ok := jsonNumber(event["output_index"])
 	if !ok {
 		return 0, false
 	}
@@ -156,7 +156,7 @@ func ProcessCodexEvent(data string, state *CodexStreamState, responseID string, 
 			if itemID != "" {
 				state.ItemIDToIdx[itemID] = idx
 			}
-			if outputIndex, ok := event["output_index"].(float64); ok {
+			if outputIndex, ok := jsonNumber(event["output_index"]); ok {
 				if state.OutputIndexToIdx == nil {
 					state.OutputIndexToIdx = make(map[int]int)
 				}
@@ -450,11 +450,35 @@ func ProcessCodexEvent(data string, state *CodexStreamState, responseID string, 
 			}
 		}
 		return nil
-	case "response.completed":
+	case "response.completed", "response.incomplete", "response.done":
 		state.Completed = true
 		finishReason := "stop"
 		if state.ToolCallCount > 0 {
 			finishReason = "tool_calls"
+		}
+		// response.incomplete is a terminal the upstream truncated on purpose:
+		// the answer stopped at the output limit or behind the content filter.
+		// Reporting it as a plain "stop" told the client a cut turn was whole,
+		// so it never continued. The Chat spelling of both is a finish_reason.
+		resp, _ := event["response"].(map[string]any)
+		status, _ := resp["status"].(string)
+		if eventType == "response.incomplete" || status == "incomplete" {
+			reason := ""
+			if details, ok := resp["incomplete_details"].(map[string]any); ok {
+				reason, _ = details["reason"].(string)
+			}
+			switch reason {
+			case "max_output_tokens":
+				finishReason = "length"
+			case "content_filter":
+				finishReason = "content_filter"
+			default:
+				// No upstream reason, or one with no Chat spelling (a cut
+				// tool call): still never report a truncated turn as "stop".
+				if finishReason == "stop" {
+					finishReason = "length"
+				}
+			}
 		}
 		chunk := map[string]any{
 			"id":      responseID,
@@ -501,17 +525,17 @@ func codexUsageMap(resp map[string]any) map[string]any {
 		{"output_tokens", "completion_tokens"},
 		{"total_tokens", "total_tokens"},
 	} {
-		if v, ok := usage[f.from].(float64); ok {
+		if v, ok := jsonNumber(usage[f.from]); ok {
 			chunkUsage[f.to] = int(v)
 		}
 	}
 	if inDetails, ok := usage["input_tokens_details"].(map[string]any); ok {
-		if cTok, ok := inDetails["cached_tokens"].(float64); ok {
+		if cTok, ok := jsonNumber(inDetails["cached_tokens"]); ok {
 			chunkUsage["prompt_tokens_details"] = map[string]any{"cached_tokens": int(cTok)}
 		}
 	}
 	if outDetails, ok := usage["output_tokens_details"].(map[string]any); ok {
-		if rTok, ok := outDetails["reasoning_tokens"].(float64); ok {
+		if rTok, ok := jsonNumber(outDetails["reasoning_tokens"]); ok {
 			chunkUsage["completion_tokens_details"] = map[string]any{"reasoning_tokens": int(rTok)}
 		}
 	}

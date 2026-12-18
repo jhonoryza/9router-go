@@ -381,3 +381,95 @@ func SetupServerRouter(r chi.Router, repo *db.Repo, ts *TokenSaverConfig) *chat.
 	SetupConsoleLogRoutes(r, repo)
 	return engineChatH
 }
+
+func SetupConsoleLogRoutes(r chi.Router, repo *db.Repo) {
+	r.Group(func(r chi.Router) {
+		r.Use(middleware.RequireConsoleLogAuth(repo))
+		r.Get("/api/translator/console-logs", HandleConsoleLogsGet)
+		r.Delete("/api/translator/console-logs", HandleConsoleLogsDelete)
+		r.Get("/api/translator/console-logs/stream", HandleConsoleLogsStream)
+		r.Get("/api/translator/console-logs/level", HandleConsoleLogsLevelGet)
+		r.Put("/api/translator/console-logs/level", HandleConsoleLogsLevelPut)
+	})
+}
+
+func mountOAuthRoutes(r interface {
+	Get(pattern string, handlerFn http.HandlerFunc)
+	Post(pattern string, handlerFn http.HandlerFunc)
+}, oauthH *oauth.OAuthHandler) {
+	r.Post("/api/oauth/{provider}/import", oauthH.HandleOAuthImport)
+	// MiniMax Code lease auth: probe the desktop broker, then create a
+	// connection that borrows the desktop app's sign-in.
+	r.Get("/api/oauth/{provider}/lease-status", oauthH.HandleLeaseStatus)
+	r.Post("/api/oauth/{provider}/lease-connect", oauthH.HandleLeaseConnect)
+	r.Get("/api/oauth/kiro/social-authorize", oauthH.HandleOAuthKiroSocialAuthorize)
+	r.Post("/api/oauth/kiro/social-exchange", oauthH.HandleOAuthKiroSocialExchange)
+	r.Post("/api/oauth/kiro/import", oauthH.HandleKiroImport)
+	r.Post("/api/oauth/kiro/import-cli-proxy", oauthH.HandleKiroImportCliProxy)
+	r.Get("/api/oauth/kiro/auto-import", oauthH.HandleKiroAutoImport)
+	r.Get("/api/oauth/commandcode/auto-import", oauthH.HandleCommandcodeAutoImport)
+	r.Post("/api/oauth/kiro/api-key", oauthH.HandleKiroAPIKey)
+	r.Post("/api/oauth/codex/bulk-import", oauthH.HandleOAuthCodexBulkImport)
+	r.Post("/api/oauth/grok-cli/bulk-import", oauthH.HandleOAuthGrokCliBulkImport)
+	r.Post("/api/oauth/freebuff/initiate", oauthH.HandleFreebuffInitiate)
+	r.Post("/api/oauth/freebuff/poll", oauthH.HandleFreebuffPoll)
+	r.Get("/api/oauth/freebuff/session", oauthH.HandleFreebuffSessionStatus)
+	r.Post("/api/oauth/freebuff/session/switch", oauthH.HandleFreebuffSessionSwitch)
+	// free-pi: GitHub device flow. initiate() refuses to call upstream unless the
+	// request asserts the user accepted the consent screen, and the consent text
+	// itself is served from here rather than duplicated in the SPA.
+	r.Get("/api/oauth/free-pi/consent", oauthH.HandleFreePiConsent)
+	r.Post("/api/oauth/free-pi/initiate", oauthH.HandleFreePiInitiate)
+	r.Post("/api/oauth/free-pi/poll", oauthH.HandleFreePiPoll)
+	// The dashboard equivalent of free-pi-cli's /close-other-session: a
+	// deliberate user action, because the same call would also end a human's
+	// running CLI session on that account.
+	r.Post("/api/oauth/free-pi/session/reset", oauthH.HandleFreePiSessionReset)
+	r.Get("/api/oauth/antigravity/authorize", oauthH.HandleAntigravityAuthorize)
+	r.Post("/api/oauth/antigravity/exchange", oauthH.HandleAntigravityExchange)
+	// agy-acp: same Google consumer OAuth client, its own connection rows.
+	r.Get("/api/oauth/agy-acp/authorize", oauthH.HandleAGYACPAuthorize)
+	r.Post("/api/oauth/agy-acp/exchange", oauthH.HandleAGYACPExchange)
+	r.Get("/api/oauth/cline/authorize", oauthH.HandleClineAuthorize)
+	r.Post("/api/oauth/cline/exchange", oauthH.HandleClineExchange)
+	r.Get("/api/oauth/pkce/authorize", oauthH.HandlePKCEAuthorize)
+	r.Post("/api/oauth/pkce/exchange", oauthH.HandlePKCEExchange)
+	// Codex's OAuth client only accepts its registered loopback redirect URI,
+	// so the callback is served by a dedicated fixed-port listener rather than
+	// the dashboard's /callback page. See internal/handlers/oauth/codex_proxy.go.
+	r.Get("/api/oauth/codex/start-proxy", oauthH.HandleCodexStartProxy)
+	r.Get("/api/oauth/codex/poll-status", oauthH.HandleCodexPollStatus)
+	r.Get("/api/oauth/codex/stop-proxy", oauthH.HandleCodexStopProxy)
+	r.Get("/api/oauth/callback-result", oauthH.HandleCallbackResult)
+	r.Get("/api/oauth/authcode/authorize", oauthH.HandleAuthCodeAuthorize)
+	r.Post("/api/oauth/authcode/exchange", oauthH.HandleAuthCodeExchange)
+	r.Get("/api/oauth/trae/authorize", oauthH.HandleTraeAuthorize)
+	r.Post("/api/oauth/trae/exchange", oauthH.HandleTraeExchange)
+	r.Get("/api/oauth/windsurf/authorize", oauthH.HandleWindsurfAuthorize)
+	r.Post("/api/oauth/windsurf/exchange", oauthH.HandleWindsurfExchange)
+	r.Get("/api/oauth/zed/authorize", oauthH.HandleZedAuthorize)
+	r.Post("/api/oauth/zed/exchange", oauthH.HandleZedExchange)
+	r.Get("/api/oauth/autoclaw/authorize", oauthH.HandleAutoclawAuthorize)
+	r.Get("/api/oauth/autoclaw/captcha-config", oauthH.HandleAutoclawCaptchaConfig)
+	r.Post("/api/oauth/autoclaw/exchange", oauthH.HandleAutoclawExchange)
+	r.Post("/api/oauth/device/start", oauthH.HandleDeviceStart)
+	r.Post("/api/oauth/device/poll", oauthH.HandleDevicePoll)
+	r.Post("/api/oauth/cursor/import", oauthH.HandleCursorImport)
+	r.Get("/api/oauth/cursor/auto-import", oauthH.HandleCursorAutoImport)
+	r.Get("/api/oauth/kimchi/authorize", oauthH.HandleKimchiAuthorize)
+	r.Post("/api/oauth/kimchi/exchange", oauthH.HandleKimchiExchange)
+	r.Post("/api/oauth/gitlab/pat", oauthH.HandleGitlabPAT)
+	r.Post("/api/oauth/iflow/cookie", oauthH.HandleIflowCookie)
+	r.Get("/api/oauth/xiaomi-mimo/authorize", oauthH.HandleMimoAuthorize)
+	r.Post("/api/oauth/xiaomi-mimo/exchange", oauthH.HandleMimoExchange)
+}
+
+// SetupServerRouter mounts public endpoints (/health, /api/hello) and
+// API-key protected routes (all engine + admin routes) on the chi router.
+//
+// It returns the engine's chat handler: the one SetupRoutes built and the
+// dashboard group is mounted on. The auto-ping scheduler sends its pings
+// through that same instance, so a ping resolves credentials, refreshes OAuth
+// and picks an executor the way real traffic does. Returning it is what keeps
+// the gateway from building a second handler for the scheduler — see the
+// warning on SetupRoutes about the two PersistentStores.

@@ -162,7 +162,18 @@ func (h *ChatHandler) HandleMessages(w http.ResponseWriter, r *http.Request) {
 			workingBody["stream_options"] = map[string]any{"include_usage": true}
 		}
 	}
-	ctx := handlerutil.WithSessionID(r.Context(), handlerutil.ExtractSessionID(r))
+	sessionID := handlerutil.ExtractSessionID(r)
+	if sessionID == "" {
+		// Claude Code carries its session in metadata.user_id, not a header.
+		// Without it the account affinity never binds and a conversation
+		// bound upstream (free-pi) lands on a different account next turn.
+		sessionID = claudeSessionIDFromBody(body)
+	}
+	ctx := handlerutil.WithSessionID(r.Context(), sessionID)
+	// No header or metadata session: a conversation-bound target (free-pi)
+	// still needs its opening account pinned, so the body's own stable
+	// conversation identity takes the session slot. See withConversationSession.
+	ctx = withConversationSession(ctx, modelInfo, body)
 	// Same one-settings-holder install as the Chat Completions path.
 	ctx = withRequestSettingsHolder(ctx)
 	// Same end-to-end bound as the Chat Completions path.
@@ -219,7 +230,7 @@ func (h *ChatHandler) HandleMessages(w http.ResponseWriter, r *http.Request) {
 	requiredCaps := DetectRequiredCapabilities(body)
 
 	if len(modelInfo.ComboModels) > 0 {
-		augmented, comboStrategy, injected := h.applyCapacityAdapter(modelInfo.ComboModels, requiredCaps, modelInfo.Strategy, reqBody.Model, requestKeyID(r))
+		augmented, comboStrategy, injected := h.applyCapacityAdapter(ctx, modelInfo.ComboModels, requiredCaps, modelInfo.Strategy, reqBody.Model, requestKeyID(r))
 		// The capacity pool can prepend a capable model from a provider the
 		// client excluded, so the augmented list faces the same preference
 		// filter the combo's own members already passed.
@@ -241,19 +252,19 @@ func (h *ChatHandler) HandleMessages(w http.ResponseWriter, r *http.Request) {
 		// is text-only. When no candidate can serve it, strip it rather than
 		// let a text-only upstream reject the whole conversation on a block
 		// this turn does not need.
-		if cleaned, changed := maybeStripLegacyMedia(workingBody, augmented); changed {
+		if cleaned, changed := h.stripLegacyMedia(workingBody, augmented); changed {
 			workingBody = cleaned
 		}
-		if h.comboBudgetExhausted(reqBody.Model) {
+		if h.comboBudgetExhausted(ctx, reqBody.Model) {
 			// Same admission gate as the Chat Completions path: the combo spent
 			// its ceiling, so it is withheld rather than reordered, and the
 			// first member serves the turn as a plain single-model request.
 			log.Info("combo", "budget ceiling reached, combo withheld", "combo", reqBody.Model)
-			h.recordComboBudgetCall(reqBody.Model)
+			h.recordComboBudgetCall(ctx, reqBody.Model)
 			h.handleMessagesSingleModel(ctx, w, workingBody, h.singleModelFromCombo(ctx, modelInfo, augmented), reqBody.Stream, translateResponse)
 			return
 		}
-		h.recordComboBudgetCall(reqBody.Model)
+		h.recordComboBudgetCall(ctx, reqBody.Model)
 		h.handleMessagesComboFallback(ctx, w, workingBody, augmented, comboStrategy, reqBody.Stream, reqBody.Model, modelInfo.StickyLimit, injected...)
 		return
 	}
@@ -263,7 +274,7 @@ func (h *ChatHandler) HandleMessages(w http.ResponseWriter, r *http.Request) {
 	if !strings.Contains(targetEntry, "/") && modelInfo != nil && modelInfo.Provider != "" {
 		targetEntry = modelInfo.Provider + "/" + modelInfo.Model
 	}
-	augmented, strat := h.AugmentModelsWithCapacityAdapter([]string{targetEntry}, requiredCaps, requestKeyID(r))
+	augmented, strat := h.AugmentModelsWithCapacityAdapter(ctx, []string{targetEntry}, requiredCaps, requestKeyID(r))
 	// The capacity pool can prepend a capable model from a provider the
 	// client excluded, so the augmented list faces the same preference
 	// filter the target already passed.
@@ -272,7 +283,7 @@ func (h *ChatHandler) HandleMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	augmented = filtered
-	if cleaned, changed := maybeStripLegacyMedia(workingBody, augmented); changed {
+	if cleaned, changed := h.stripLegacyMedia(workingBody, augmented); changed {
 		workingBody = cleaned
 	}
 	if len(augmented) > 1 {

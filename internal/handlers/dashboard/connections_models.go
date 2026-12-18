@@ -39,88 +39,6 @@ func (h *DashboardHandler) HandleGetConnectionModels(w http.ResponseWriter, r *h
 	})
 }
 
-// withModelCapabilities enriches a provider's live catalogue with the
-// capability block the pickers render. The live feeds answer with their own
-// field names — `isVL` vs `vision`, `contextLength` vs `context_length` — and a
-// client that reads only one spelling shows a model with no icons and no
-// limits. One normalisation here keeps every live branch (claude, anthropic,
-// zed, cline/clinepass, commandcode, the ModelsListURL aggregators, github,
-// codebuddy and qoder) agreeing with GET /api/models/caps, which resolves the
-// same tables server-side.
-//
-// Existing non-nil values are never overwritten: a feed that states its own
-// window or its own reasoning flag is the provider's number, not a guess.
-func withModelCapabilities(provider string, models any) []map[string]any {
-	items := modelItemsAsMaps(models)
-	out := make([]map[string]any, 0, len(items))
-	for _, item := range items {
-		id := modelItemID(item)
-		if id == "" {
-			continue
-		}
-		caps := providers.GetCapabilitiesForModel(provider, id)
-		levels := providers.GetThinkingLevels(provider, id)
-		setMissing(item, "contextLength", caps.ContextWindow)
-		setMissing(item, "isVL", caps.Vision)
-		setMissing(item, "isReasoning", caps.Reasoning)
-		if len(levels) > 0 {
-			setMissing(item, "thinking_levels", levels)
-		}
-		out = append(out, item)
-	}
-	return out
-}
-
-// modelItemsAsMaps converts whatever shape a branch holds its catalogue in into
-// the map form the enrichment writes into. Typed structs (ZedModel, CopilotModel,
-// clineModelItem) go through their JSON tags; `[]any` and `[]map[...]any` are
-// already there.
-func modelItemsAsMaps(models any) []map[string]any {
-	switch typed := models.(type) {
-	case nil:
-		return nil
-	case []map[string]any:
-		return typed
-	case []any:
-		out := make([]map[string]any, 0, len(typed))
-		for _, entry := range typed {
-			if m, ok := entry.(map[string]any); ok {
-				out = append(out, m)
-			}
-		}
-		return out
-	}
-	raw, err := json.Marshal(models)
-	if err != nil {
-		return nil
-	}
-	var out []map[string]any
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil
-	}
-	return out
-}
-
-// modelItemID reads a catalogue entry's id under the three spellings the live
-// feeds use.
-func modelItemID(item map[string]any) string {
-	for _, key := range [...]string{"id", "slug", "model"} {
-		if s, ok := item[key].(string); ok && s != "" {
-			return s
-		}
-	}
-	return ""
-}
-
-// setMissing writes value under key only when the key is absent or nil, so an
-// upstream-stated field survives the enrichment.
-func setMissing(item map[string]any, key string, value any) {
-	if current, ok := item[key]; ok && current != nil {
-		return
-	}
-	item[key] = value
-}
-
 // writeConnectionModels is HandleGetConnectionModels with the connection id
 // already resolved. The split exists because model sync (POST
 // /api/models/sync) needs the same discovery for a connection it selected
@@ -490,6 +408,32 @@ func (h *DashboardHandler) writeConnectionModels(w http.ResponseWriter, r *http.
 		return
 	}
 
+	// MiniMax's catalogue is resolved live from both authenticated feeds
+	// (OpenAI + Anthropic shapes) and merged over the static registry
+	// (upstream bf0ad380a). Both feeds failing falls back to the static list
+	// with a warning, so the picker never goes blank on a dead endpoint.
+	if conn.Provider == "minimax" {
+		token := connData.APIKey
+		if token == "" {
+			token = connData.AccessToken
+		}
+		if token == "" {
+			handlerutil.WriteJSONError(w, http.StatusUnauthorized, "no API key configured")
+			return
+		}
+		items, warning := fetchMiniMaxDashboardModels(r.Context(), token)
+		payload := map[string]any{
+			"provider":     conn.Provider,
+			"connectionId": conn.ID,
+			"models":       withModelCapabilities(conn.Provider, items),
+		}
+		if warning != "" {
+			payload["warning"] = warning
+		}
+		handlerutil.WriteJSON(w, http.StatusOK, payload)
+		return
+	}
+
 	// OpenAI-compatible aggregators with a live /v1/models catalogue. The
 	// connection's key is the only credential these need.
 	if listURL := providers.ModelsListURL(conn.Provider); listURL != "" {
@@ -803,4 +747,141 @@ func mergeClineFreeTier(catalogue, free []any) []any {
 		}
 	}
 	return catalogue
+}
+
+// MiniMax live-discovery endpoints (upstream open-sse/services/minimaxModels.js).
+// Variables so tests can assert the probe URLs without network access.
+var (
+	minimaxDashboardOpenAIURL    = "https://api.minimax.io/v1/models"
+	minimaxDashboardAnthropicURL = "https://api.minimax.io/anthropic/v1/models"
+)
+
+// fetchMiniMaxDashboardModels resolves MiniMax's catalogue for the dashboard
+// picker: both authenticated feeds are probed in parallel, merged by id
+// (a feed's display_name wins), and layered over the static registry so
+// non-chat entries (TTS/image) survive. Both feeds failing yields the static
+// list plus a warning — the same fallback upstream serves.
+func fetchMiniMaxDashboardModels(ctx context.Context, token string) ([]any, string) {
+	type feedResult struct {
+		feed  string
+		items []map[string]any
+	}
+	ch := make(chan feedResult, 2)
+	go func() {
+		ch <- feedResult{"openai", fetchMiniMaxFeedItems(ctx, minimaxDashboardOpenAIURL, map[string]string{
+			"Authorization": "Bearer " + token,
+		})}
+	}()
+	go func() {
+		ch <- feedResult{"anthropic", fetchMiniMaxFeedItems(ctx, minimaxDashboardAnthropicURL, map[string]string{
+			"x-api-key":         token,
+			"anthropic-version": "2023-06-01",
+		})}
+	}()
+	var openai, anthropic []map[string]any
+	for range 2 {
+		res := <-ch
+		if res.feed == "openai" {
+			openai = res.items
+		} else {
+			anthropic = res.items
+		}
+	}
+
+	static := make([]any, 0, 16)
+	present := make(map[string]bool)
+	for _, id := range providers.GetProviderModels("minimax") {
+		static = append(static, map[string]any{"id": id, "name": id})
+		present[id] = true
+	}
+	if openai == nil && anthropic == nil {
+		return static, "MiniMax returned no live models; falling back to static catalog."
+	}
+
+	byID := make(map[string]map[string]any)
+	for _, item := range append(append([]map[string]any{}, openai...), anthropic...) {
+		id, _ := item["id"].(string)
+		if id == "" {
+			continue
+		}
+		if existing, ok := byID[id]; ok {
+			if name, _ := item["name"].(string); name != "" && name != id {
+				existing["name"] = name
+			}
+			continue
+		}
+		byID[id] = item
+	}
+	// A live entry for a statically known id replaces the static placeholder,
+	// so the feed's display_name and stated limits survive; ids only the
+	// static catalogue knows (TTS/image) stay untouched.
+	for i, item := range static {
+		id := item.(map[string]any)["id"].(string)
+		if live, ok := byID[id]; ok {
+			static[i] = live
+			delete(byID, id)
+		}
+	}
+	out := make([]any, 0, len(static)+len(byID))
+	out = append(out, static...)
+	seen := make(map[string]bool)
+	for _, item := range static {
+		seen[item.(map[string]any)["id"].(string)] = true
+	}
+	for _, item := range append(append([]map[string]any{}, openai...), anthropic...) {
+		id, _ := item["id"].(string)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, byID[id])
+	}
+	return out, ""
+}
+
+// fetchMiniMaxFeedItems reads one MiniMax feed into id/name maps. Any failure
+// — transport, non-200, malformed body — yields nil so the other feed (or the
+// static fallback) decides.
+func fetchMiniMaxFeedItems(ctx context.Context, url string, headers map[string]string) []map[string]any {
+	status, body, err := validateProbeDo(ctx, http.MethodGet, url, headers, nil)
+	if err != nil || status != http.StatusOK {
+		return nil
+	}
+	var payload struct {
+		Data []struct {
+			ID          string `json:"id"`
+			DisplayName string `json:"display_name"`
+			Name        string `json:"name"`
+			ContextLen  int    `json:"context_length"`
+			MaxOutput   int    `json:"max_output_tokens"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(body, &payload) != nil {
+		return nil
+	}
+	out := make([]map[string]any, 0, len(payload.Data))
+	for _, m := range payload.Data {
+		if strings.TrimSpace(m.ID) == "" {
+			continue
+		}
+		name := m.DisplayName
+		if name == "" {
+			name = m.Name
+		}
+		if name == "" {
+			name = m.ID
+		}
+		item := map[string]any{"id": m.ID, "name": name}
+		if m.ContextLen > 0 {
+			item["contextLength"] = m.ContextLen
+		}
+		if m.MaxOutput > 0 {
+			item["maxOutputTokens"] = m.MaxOutput
+		}
+		out = append(out, item)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }

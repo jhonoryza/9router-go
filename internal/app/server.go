@@ -133,6 +133,10 @@ func ProvideServer(p ServerParams) *http.Server {
 			startQoderCheckin(shutdown.Context(), p.Repo, config.ResolveDataDir())
 			// Claim MiniMax Code daily check-in credits on the same cadence.
 			startMiniMaxCheckin(shutdown.Context(), p.Repo, config.ResolveDataDir())
+			// AutoClaw has no background loop by design: its daily claim is
+			// operator-triggered from the Quota Tracker (POST
+			// /api/autoclaw/checkins/{connectionId}), so no client polling
+			// pattern a WAF could flag as bot traffic accumulates here.
 			db.StartRetentionLoop(shutdown.Context(), p.Repo, db.DefaultRequestDetailRetention)
 			// Daily live-catalog refresh: /v1/models never fetches, so this is
 			// what keeps the persisted catalogs current (dashboard sync button
@@ -149,6 +153,7 @@ func ProvideServer(p ServerParams) *http.Server {
 			// after; a cold live feed on a slow upstream used to put 3-24s on
 			// that first request.
 			startLiveCatalogPrewarm(shutdown.Context(), p.Repo, p.ChatHandler)
+			startCLIVersionRefresh(shutdown.Context())
 			startUptimeHeartbeat(shutdown.Context(), p.Repo)
 			startHeadroomOnBoot(p.Repo, config.ResolveDataDir())
 			// The expose tunnels are supervised for the life of the process:

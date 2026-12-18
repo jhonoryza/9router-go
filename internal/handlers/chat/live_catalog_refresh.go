@@ -44,12 +44,15 @@ type persistedLiveCatalog struct {
 // fetched by a refresh (the same set resolveLiveCatalog used to fetch).
 func hasLiveCatalogResolver(providerID string) bool {
 	if providerID == "kiro" || providerID == "grok-cli" || providerID == commandcodeCatalogProvider ||
-		providerID == "anthropic" || providerID == "qoder" || providerID == "qoder-cn" ||
+		providerID == "anthropic" || providerID == "claude" || providerID == "zed" ||
+		providerID == "codex" || providerID == "minimax" || providerID == "opencode" || providerID == "oc" ||
+		providerID == "qoder" || providerID == "qoder-cn" ||
 		isCompatibleProviderID(providerID) {
 		return true
 	}
 	return providers.ModelsListURL(providerID) != "" || providerHasModelsFetcher(providerID)
 }
+
 
 // RefreshLiveCatalogs fetches the live catalog for every active connection of
 // the given provider ("" = every provider that has a resolver), persists each
@@ -158,6 +161,33 @@ func (h *ChatHandler) liveCatalogFetcher(conn *models.ProviderConnection, connDa
 	case providerID == "anthropic":
 		return func(ctx context.Context, token string) []LiveModel {
 			return h.fetchAnthropicLiveCatalog(ctx, conn, connData, token)
+		}
+	case providerID == "claude":
+		// The Claude Code OAuth connection lists models with the OAuth bearer
+		// and the oauth-2025-04-20 beta header (upstream decolua/9router@43bc940e).
+		return func(ctx context.Context, token string) []LiveModel {
+			return h.fetchClaudeLiveCatalog(ctx, conn, connData, token)
+		}
+	case providerID == "zed":
+		return func(ctx context.Context, token string) []LiveModel {
+			return h.fetchZedLiveCatalog(ctx, conn, connData, token)
+		}
+	case providerID == "codex":
+		// The Codex CLI's own model list: what this account may run, with the
+		// windows and reasoning levels the backend states (#2255).
+		return func(ctx context.Context, token string) []LiveModel {
+			return h.fetchCodexLiveCatalog(ctx, conn, connData, token)
+		}
+	case providerID == "minimax":
+		// The direct API-key lane resolves its catalogue live from both
+		// authenticated MiniMax feeds (upstream bf0ad380a). minimax-cn keeps
+		// the static catalogue, mirroring upstream's resolver table.
+		return func(ctx context.Context, token string) []LiveModel {
+			return h.fetchMiniMaxLiveCatalog(ctx, conn, connData, token)
+		}
+	case providerID == "opencode" || providerID == "oc":
+		return func(ctx context.Context, _ string) []LiveModel {
+			return h.fetchOpenCodeLiveCatalog(ctx, conn, connData)
 		}
 	case providerID == "qoder" || providerID == "qoder-cn":
 		// Qoder signs its model list per account (COSY), so there is no

@@ -1,5 +1,8 @@
 <script lang="ts">
-  import { untrack, type Snippet } from 'svelte'
+  import Button from '../../lib/ui/Button.svelte'
+  import MenuItem from '../../lib/ui/MenuItem.svelte'
+  import Menu from '../../lib/ui/Menu.svelte'
+  import { onMount, untrack, type Snippet } from 'svelte'
   import {
     api,
     type ProviderConnection,
@@ -34,9 +37,12 @@
   import {
     formatCheckAllSummary,
     getBlockedModelIds,
+    isProbeStale,
+    latestLiveRequestOutcome,
     parseModelTestVerdict,
     type CheckAllSummary,
     type ModelTestStatus,
+    type RequestDetailListRow,
   } from './modelCheckAll'
   import {
     applyModelListFilter,
@@ -88,6 +94,14 @@
     freebuffBanner,
   }: Props = $props()
 
+
+  onMount(() => {
+    void refreshLatestRequestDetails()
+    const detailsTimer = setInterval(() => {
+      void refreshLatestRequestDetails()
+    }, 10_000)
+    return () => clearInterval(detailsTimer)
+  })
 
   let storageAlias = $derived(
     selectedNode?.id || catalogAlias || PROVIDER_ID_TO_ALIAS[providerId] || providerId
@@ -350,6 +364,14 @@
   // which the latency sort reads as "put this row last", so it must stay
   // absent rather than default to 0.
   let modelTestLatency = $state<Record<string, number | undefined>>({})
+  // Probe verdicts are point-in-time: a short probe can pass while a later
+  // real request to the same model is refused. The verdict keeps its own
+  // timestamp so a newer real failure can paint the row stale instead of green.
+  let modelTestAt = $state<Record<string, number>>({})
+  // Newest real-request rows (provider/model/status/timestamp) for the
+  // stale overlay. Refreshed on mount/poll and after each sweep; a failed
+  // read keeps the last page rather than blanking rows.
+  let latestRequestDetails = $state<RequestDetailListRow[]>([])
   let activeModelTestError = $state<string | null>(null)
   let checkAllSummary = $state<CheckAllSummary | null>(null)
 
@@ -690,6 +712,20 @@
     setTimeout(() => (copiedModelId = null), 2000)
   }
 
+  // Newest real-request rows for the stale overlay. One bounded page,
+  // newest-first as the endpoint returns it; matching is exact provider+model.
+  async function refreshLatestRequestDetails() {
+    const pid = providerId
+    try {
+      const res = await api.getRequestDetails(100, 0)
+      if (pid !== providerId) return
+      if (Array.isArray(res?.details)) latestRequestDetails = res.details
+    } catch {
+      // Keep the last page: a failed poll must not blank a stale chip that
+      // was already true, nor paint one that was not.
+    }
+  }
+
   async function testModel(modelId: string, silent = false) {
     // Probes take seconds; if the panel switches provider mid-flight the
     // verdict belongs to the old provider and must not be written here.
@@ -703,6 +739,7 @@
       const verdict = parseModelTestVerdict(res)
       modelTestStatuses[modelId] = verdict.status
       modelTestErrors[modelId] = verdict.error
+      modelTestAt[modelId] = Date.now()
       // The round trip is what the latency sort orders by, so it is kept
       // next to the verdict it came from. A failed probe still reports a
       // latency (the request completed, the model refused), and that number
@@ -716,6 +753,7 @@
       if (pid !== providerId) return
       modelTestStatuses[modelId] = 'error'
       modelTestLatency[modelId] = undefined
+      modelTestAt[modelId] = Date.now()
       const msg = err instanceof Error ? err.message : 'Model test failed'
       modelTestErrors[modelId] = msg
       if (!silent) activeModelTestError = `${modelId}: ${msg}`
@@ -790,15 +828,25 @@
     try {
       if (editingModel) {
         const stored = editingModel
+        const renamed = modelId !== stored.id
+        if (renamed && customModels.some((c) => c.id === modelId && (c.type || 'llm') === (stored.type || 'llm'))) {
+          alert(`A custom model "${modelId}" already exists`)
+          return
+        }
+        // A rename is save-new then delete-old: the key embeds the id.
         await api.saveCustomModel(
-          customModelKeyFor(storageAlias, stored.id, stored.type),
-          buildEditedRow(stored, {
+          customModelKeyFor(storageAlias, modelId, stored.type),
+          buildEditedRow({ ...stored, id: modelId }, {
             caps: { vision: false, reasoning: false, jailbreak: false, ...caps },
             contextWindow: limits?.contextWindow ?? 0,
             maxOutput: limits?.maxOutput ?? 0,
             extraBody,
           }),
         )
+        if (renamed) {
+          await api.deleteCustomModel(customModelKeyFor(storageAlias, stored.id, stored.type))
+          await pruneDeletedFromDisabled([stored.id])
+        }
       } else await api.saveCustomModel(customModelKeyFor(storageAlias, modelId, kind), {
         id: modelId,
         providerAlias: storageAlias,
@@ -1080,6 +1128,8 @@
     checkAllProgress = { done: 0, total: 0 }
     modelTestStatuses = {}
     modelTestErrors = {}
+    modelTestAt = {}
+    latestRequestDetails = []
     checkAllSummary = null
     activeModelTestError = null
     // The compatible-model probes share this panel's lifetime too: without
@@ -1209,6 +1259,19 @@
   // the browser (a ~30-model provider fires 30 simultaneous fetches).
   const TEST_CONCURRENCY = 6
 
+  // Latest real-request outcome for one row, or null. Provider matching
+  // tries the canonical provider id first (what resolveModel logs), then
+  // the storage alias for node-prefix rows — both exact, never fuzzy.
+  function liveOutcomeFor(modelId: string) {
+    const byCanonical = latestLiveRequestOutcome(latestRequestDetails, providerId, modelId)
+    if (byCanonical) return byCanonical
+    return latestLiveRequestOutcome(latestRequestDetails, storageAlias, modelId)
+  }
+
+  function isRowProbeStale(modelId: string): boolean {
+    return isProbeStale(liveOutcomeFor(modelId), modelTestAt[modelId])
+  }
+
   // Runs ids through the bounded pool, then publishes the sweep summary. A
   // run that outlives its provider panel publishes nothing: the verdicts it
   // produced belong to a provider this panel no longer shows.
@@ -1231,6 +1294,7 @@
       const summary = formatCheckAllSummary(modelTestStatuses)
       checkAllSummary = summary
       activeModelTestError = summary.message
+      void refreshLatestRequestDetails()
     } finally {
       if (pid === providerId) isCheckingAll = false
     }
@@ -1243,6 +1307,7 @@
     // failed verdicts it is not re-testing.
     modelTestStatuses = {}
     modelTestErrors = {}
+    modelTestAt = {}
     checkAllSummary = null
     // visibleModels, not allAvailableModels: the table below renders exactly
     // this list, so probing a disabled model produced a verdict no row could
@@ -1815,7 +1880,7 @@
   {:else}
   <div class="bg-surface border border-border-subtle rounded-[14px] shadow-[var(--shadow-soft)] p-6">
     <!-- Header -->
-    <div class="mb-4 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+    <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
       <div class="flex items-center gap-3">
         <h2 class="text-lg font-semibold">Available Models</h2>
         {#if modelDeprecationCount > 0}
@@ -1842,17 +1907,58 @@
         {/if}
       </div>
 
-      <div class="flex gap-2">
-        <button
-          type="button"
-          onclick={handleToggleAllModels}
-          class="inline-flex items-center justify-center gap-2 font-semibold transition-all duration-150 ease-out cursor-pointer active:scale-[0.97] bg-surface-2 hover:bg-surface-3 text-text-main border border-border h-7 px-3 text-xs rounded-[8px]"
-        >
-          <span class="material-symbols-outlined text-[18px]">block</span>
-          {allDisabled ? 'Enable All' : 'Disable All'}
-        </button>
+      <div class="flex flex-wrap items-center gap-2">
+        <Button variant="primary" size="sm" icon="add" onclick={() => {
+          editingModel = null
+          showAddCustomModelModal = true
+        }}>
+          Add Model
+        </Button>
+        <Menu label="Model actions" triggerIcon="more_vert" hideLabel iconOnly compact>
+          {#if (providerId === 'cline' || providerId === 'clinepass' || providerId === 'qoder' || providerId === 'qoder-cn' || providerId === 'qoder-team' || providerId === 'commandcode' || providerId === 'commandcode-goat' || providerId === 'vercel-ai-gateway' || providerId === 'chutes' || providerId === 'nvidia' || providerId === 'ollama' || providerId === 'openrouter') && providerConnections.some((c) => c.isActive !== 0)}
+            <MenuItem
+              label={(providerId === 'qoder' || providerId === 'qoder-cn' || providerId === 'qoder-team') ? 'Fetch Qoder Models' : 'Import from /models'}
+              icon="download"
+              disabled={isImportingLiveCatalogModels}
+              onSelect={handleImportLiveCatalogModels}
+            />
+          {/if}
+          {#if visibleModels.length > 0}
+            <MenuItem
+              label={`Check All Models (${visibleModels.length})`}
+              icon="troubleshoot"
+              disabled={isCheckingAll}
+              onSelect={handleCheckAllModels}
+            />
+          {/if}
+          {#if providerConnections.some((c) => c.isActive !== 0)}
+            {#if canListLiveModels}
+              <MenuItem label="Check Latest Models" icon="cached" disabled={isCheckingLatest} onSelect={handleCheckLatestModels} />
+            {/if}
+            <MenuItem label="Sync Models" icon="sync" disabled={isSyncingModels} onSelect={handleSyncModelDeprecations} />
+          {/if}
+          <div role="separator" class="my-1 border-t border-border-subtle"></div>
+          {#if visibleModels.length > 0}
+            <MenuItem label="Disable dead models" icon="heart_broken" danger disabled={isCheckingAll} onSelect={handleAutoDisableDeadModels} />
+          {/if}
+          <MenuItem
+            label={allDisabled ? 'Enable All' : 'Disable All'}
+            icon={allDisabled ? 'check' : 'block'}
+            danger={!allDisabled}
+            onSelect={handleToggleAllModels}
+          />
+        </Menu>
       </div>
     </div>
+
+    {#if isCheckingAll || isCheckingLatest || isImportingLiveCatalogModels || isSyncingModels}
+      <p role="status" class="mb-3 text-xs text-text-muted">
+        {#if isCheckingAll}Checking models ({checkAllProgress.done}/{checkAllProgress.total}).{/if}
+        {#if isCheckingLatest}Checking for new models.{/if}
+        {#if isImportingLiveCatalogModels}Fetching the model catalog.{/if}
+        {#if isSyncingModels}Syncing models.{/if}
+      </p>
+    {/if}
 
     {#if activeModelTestError}
       {@const isBlockedSeverity = checkAllSummary?.severity === 'blocked'}
@@ -1915,9 +2021,11 @@
         {@const rowCaps = modelCaps[model.id] ?? model.caps}
         {@const testStatus = modelTestStatuses[model.id]}
         {@const isTestingThis = testStatus === 'testing'}
+        {@const probeStale = testStatus === 'ok' && isRowProbeStale(model.id)}
+        {@const liveOutcome = liveOutcomeFor(model.id)}
         {@const isSessionActive = checkIsActiveSession(model.id)}
         <div
-          class="group min-w-0 w-full max-w-full rounded-lg border px-3 py-2 {testStatus === 'ok' ? 'border-green-500/40' : testStatus === 'blocked' ? 'border-amber-500/40' : testStatus === 'error' ? 'border-red-500/40' : 'border-border'} hover:bg-sidebar/50 transition-colors sm:w-auto"
+          class="group min-w-0 w-full max-w-full rounded-lg border px-3 py-2 {probeStale ? 'border-amber-500/40' : testStatus === 'ok' ? 'border-green-500/40' : testStatus === 'blocked' ? 'border-amber-500/40' : testStatus === 'error' ? 'border-red-500/40' : 'border-border'} hover:bg-sidebar/50 transition-colors sm:w-auto"
         >
           <div class="flex min-w-0 flex-col gap-1.5 sm:flex-row sm:items-center sm:gap-2">
             <div class="flex min-w-0 flex-1 items-start gap-2 sm:items-center">
@@ -1950,6 +2058,15 @@
                     </span>
                   {/if}
                   <DeprecatedBadge provider={providerId} model={model.id} />
+                  {#if probeStale}
+                    <span
+                      data-testid="latest-request-failed"
+                      class="inline-flex items-center text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-amber-500/30"
+                      title={`Latest real request failed at ${liveOutcome?.at ?? ''} — the passed probe is stale. Re-test to re-check.`}
+                    >
+                      Last failed · probe stale
+                    </span>
+                  {/if}
                 </div>
                 <span class="flex min-w-0 items-center text-[9px] gap-1 pl-1">
                   <span class="truncate text-[9px] italic text-text-muted/70">{model.name}</span>
@@ -2100,89 +2217,6 @@
         </div>
       {/each}
 
-      <!-- Add Model button inside the same flex-wrap -->
-      <button
-        type="button"
-        onclick={() => {
-          editingModel = null
-          showAddCustomModelModal = true
-        }}
-        class="flex w-full items-center justify-center gap-1.5 rounded-lg border border-dashed border-primary/40 px-3 py-2 text-xs text-primary transition-colors hover:border-primary hover:bg-primary/5 sm:w-auto cursor-pointer"
-      >
-        <span class="material-symbols-outlined text-sm">add</span>
-        Add Model
-      </button>
-
-      {#if (providerId === 'cline' || providerId === 'clinepass' || providerId === 'qoder' || providerId === 'qoder-cn' || providerId === 'qoder-team' || providerId === 'commandcode' || providerId === 'commandcode-goat' || providerId === 'vercel-ai-gateway' || providerId === 'chutes' || providerId === 'nvidia' || providerId === 'ollama' || providerId === 'openrouter') && providerConnections.some((c) => c.isActive !== 0)}
-        <button
-          type="button"
-          onclick={handleImportLiveCatalogModels}
-          disabled={isImportingLiveCatalogModels}
-          class="flex w-full items-center justify-center gap-1.5 rounded-lg border border-border bg-surface-2 hover:bg-surface-3 px-3 py-2 text-xs text-text-main transition-colors sm:w-auto cursor-pointer disabled:opacity-50"
-        >
-          <span class="material-symbols-outlined text-sm {isImportingLiveCatalogModels ? 'animate-spin' : ''}">
-            {isImportingLiveCatalogModels ? 'progress_activity' : 'download'}
-          </span>
-          {isImportingLiveCatalogModels
-            ? 'Fetching...'
-            : providerId === 'qoder' || providerId === 'qoder-cn' || providerId === 'qoder-team'
-              ? 'Fetch Qoder Models'
-              : 'Import from /models'}
-        </button>
-      {/if}
-
-      {#if visibleModels.length > 0}
-        <button
-          type="button"
-          onclick={handleCheckAllModels}
-          disabled={isCheckingAll}
-          class="flex w-full items-center justify-center gap-1.5 rounded-lg border border-border bg-surface-2 hover:bg-surface-3 px-3 py-2 text-xs text-text-main transition-colors sm:w-auto cursor-pointer disabled:opacity-50"
-          title="Send a minimal request to every model and mark the ones that fail"
-        >
-          <span class="material-symbols-outlined text-sm">{isCheckingAll ? 'progress_activity' : 'troubleshoot'}</span>
-          {isCheckingAll
-            ? `Checking ${checkAllProgress.done}/${checkAllProgress.total}...`
-            : `Check All Models (${visibleModels.length})`}
-        </button>
-        <button
-          type="button"
-          onclick={handleAutoDisableDeadModels}
-          disabled={isCheckingAll}
-          class="flex w-full items-center justify-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 px-3 py-2 text-xs text-amber-600 transition-colors sm:w-auto cursor-pointer disabled:opacity-50 dark:text-amber-400"
-          title="Disable every model whose last probe failed or whose account is in cooldown. They stop appearing in /v1/models and every model picker, and leave the combos they were in."
-        >
-          <span class="material-symbols-outlined text-sm">heart_broken</span>
-          Disable dead models
-        </button>
-      {/if}
-
-      {#if canListLiveModels && providerConnections.some((c) => c.isActive !== 0)}
-        <button
-          type="button"
-          onclick={handleCheckLatestModels}
-          disabled={isCheckingLatest}
-          class="flex w-full items-center justify-center gap-1.5 rounded-lg border border-border bg-surface-2 hover:bg-surface-3 px-3 py-2 text-xs text-text-main transition-colors sm:w-auto cursor-pointer disabled:opacity-50"
-          title="Fetch the provider's live catalog and list models you have not added yet"
-        >
-          <span class="material-symbols-outlined text-sm">{isCheckingLatest ? 'progress_activity' : 'cached'}</span>
-          {isCheckingLatest ? 'Checking...' : 'Check Latest Models'}
-        </button>
-      {/if}
-
-      {#if providerConnections.some((c) => c.isActive !== 0)}
-        <button
-          type="button"
-          onclick={handleSyncModelDeprecations}
-          disabled={isSyncingModels}
-          class="flex w-full items-center justify-center gap-1.5 rounded-lg border border-border bg-surface-2 hover:bg-surface-3 px-3 py-2 text-xs text-text-main transition-colors sm:w-auto cursor-pointer disabled:opacity-50"
-          title="Re-read the provider's live catalog and clear the Deprecated badge from any model it still serves"
-        >
-          <span class="material-symbols-outlined text-sm {isSyncingModels ? 'animate-spin' : ''}">
-            {isSyncingModels ? 'progress_activity' : 'sync'}
-          </span>
-          {isSyncingModels ? 'Syncing...' : 'Sync Models'}
-        </button>
-      {/if}
     </div>
 
     {#if latestModels.length > 0 || latestError}
