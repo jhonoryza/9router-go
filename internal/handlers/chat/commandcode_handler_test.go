@@ -169,7 +169,7 @@ func TestForwardCommandcodeRequest_Success(t *testing.T) {
 		// CLI v1.96.1 (upstream decolua/9router@de47e14a, v0.6.3 moved the
 		// identity version from 1.88.5); the previous assertion pinned
 		// 1.88.5 (b114fa9f moved it from 1.88.0).
-		if r.Header.Get("x-command-code-version") != "1.96.1" {
+		if r.Header.Get("x-command-code-version") != "1.100.1" {
 			t.Errorf("expected x-command-code-version header, got %q", r.Header.Get("x-command-code-version"))
 		}
 		if r.Header.Get("x-cli-environment") != "production" {

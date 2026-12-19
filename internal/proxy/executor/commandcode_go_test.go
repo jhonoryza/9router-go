@@ -49,7 +49,7 @@ func TestForwardCommandCodeGo_CLIWire(t *testing.T) {
 		AuthHeader: "Authorization",
 		AuthScheme: "bearer",
 		StaticHeaders: map[string]string{
-			"x-command-code-version": "1.96.2",
+			"x-command-code-version": "1.100.1",
 			"x-cli-environment":      "production",
 		},
 	}
