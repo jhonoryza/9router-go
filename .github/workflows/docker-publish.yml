@@ -19,6 +19,10 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
+      - name: Resolve Go version
+        id: goversion
+        run: echo "version=$(./scripts/go-version.sh)" >> "$GITHUB_OUTPUT"
+
       - name: Docker meta
         id: meta
         uses: docker/metadata-action@v5
@@ -34,6 +38,8 @@ jobs:
           context: .
           platforms: linux/amd64
           push: true
+          build-args: |
+            GO_VERSION=${{ steps.goversion.outputs.version }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
