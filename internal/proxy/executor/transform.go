@@ -245,22 +245,6 @@ func stripCodexNode(node any) any {
 	}
 }
 
-func isOpencodeFreeTierModelID(model string) bool {
-	base := model
-	if idx := strings.IndexByte(base, '('); idx != -1 {
-		base = base[:idx]
-	}
-	base = strings.TrimPrefix(base, "oc/")
-	base = strings.TrimPrefix(base, "opencode/")
-	base = strings.TrimSpace(base)
-	for _, provider := range []string{"opencode", "opencode-zen", "opencode-go"} {
-		if providers.IsOpencodeFreeTierModel(provider, base) {
-			return true
-		}
-	}
-	return false
-}
-
 // openAIMessageKeys are standard message object fields accepted by OpenAI Chat Completions
 // and compatible upstreams like OpenCode and DeepSeek. Any foreign key (such as "reasoning",
 // "reasoning_details", "thinking", "thought", "annotations", etc.) is rejected by upstream
