@@ -115,6 +115,10 @@ func setCommandCodeGoHeaders(h http.Header, apiKey, sessionID string) {
 	h.Set("x-project-slug", commandcodeProjectSlug)
 	h.Set("x-taste-learning", "false")
 	if sessionID != "" {
+		// CommandCode-Session-Id is the canonical session header; upstream
+		// enforces a session ID on every plan from 2026-12-23 (400
+		// session_id_required) and treats x-session-id only as a fallback.
 		h.Set("x-session-id", sessionID)
+		h.Set("CommandCode-Session-Id", sessionID)
 	}
 }

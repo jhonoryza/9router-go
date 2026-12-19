@@ -288,7 +288,11 @@ func forwardCommandcodeOnce(ctx context.Context, w http.ResponseWriter, req *Req
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Authorization", "Bearer "+req.APIKey)
 	// x-session-id mirrors the body's threadId, as the official CLI does.
+	// CommandCode-Session-Id is the canonical session header; upstream
+	// enforces a session ID on every plan from 2026-12-23 (400
+	// session_id_required) and treats x-session-id only as a fallback.
 	r.Header.Set("x-session-id", threadID)
+	r.Header.Set("CommandCode-Session-Id", threadID)
 	r.Header.Set("x-project-slug", commandcodeProjectSlug)
 	// Defaults mirror the registry StaticHeaders (command-code@1.100.1,
 	// upstream decolua/9router@de47e14a); the loop below lets a configured
