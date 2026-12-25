@@ -2,7 +2,14 @@
 
 ![9router-go](docs/logo.svg)
 
-# 9router-go
+# 9router-go (fork — ARCHIVED)
+
+> [!WARNING]
+> **This fork is archived.** All my contributions (PRs #2758, #2992, #3018 — commandcode identity 1.100.1 + `CommandCode-Session-Id` on the alpha lane) have been merged upstream.
+>
+> - Upstream: [luqman-v1/9router-go](https://github.com/luqman-v1/9router-go)
+> - Deploy image: `luqmenul/9router-go` (my SG runs `1.9.21-exp.1`)
+> - Do not open PRs/issues here — go upstream instead.
 
 ### FREE AI Router & Token Saver with Single Binary
 
